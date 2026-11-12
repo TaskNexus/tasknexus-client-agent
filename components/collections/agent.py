@@ -5,6 +5,7 @@ from pipeline.component_framework.component import Component
 from pipeline.core.flow.activity import Service, StaticIntervalGenerator
 from pipeline.core.flow.io import StringItemSchema, ObjectItemSchema
 from components.schemas import ExtendedArraySchema, ExtendedStringSchema, ExtendedObjectSchema
+from client_agents.ai_environment import build_ai_dispatch_environment, revoke_platform_token, seal_dispatch_payload
 from client_agents.dispatch_stream import publish_dispatch_event
 from workflows.workspace import (
     WORKSPACE_MODE_NONE,
@@ -291,6 +292,7 @@ class ClientAgentService(Service):
         data.set_outputs('_code', code)
         data.set_outputs('_timeout', int(timeout) if timeout else 3600)
         data.set_outputs('_pipeline_id', pipeline_id)
+        data.set_outputs('_project_id', project_id)
         data.set_outputs('_client_repo_url', client_repo_url)
         data.set_outputs('_client_repo_ref', client_repo_ref)
         data.set_outputs('_client_repo_token', client_repo_token)
@@ -352,9 +354,16 @@ class ClientAgentService(Service):
         base_environment = self._normalize_env_parameters(agent.environment)
         try:
             auth_environment = self._build_required_auth_environment(pipeline_id)
+            ai_environment, platform_token_id = build_ai_dispatch_environment(
+                project_id=data.get_one_of_outputs('_project_id'),
+                pipeline_id=pipeline_id,
+                parameters=task_parameters,
+                timeout=timeout,
+            )
         except Exception as exc:
             data.outputs.ex_data = str(exc)
             return False
+        data.set_outputs('_platform_token_id', platform_token_id)
 
         merged_environment = {
             key: self._stringify_environment_value(value)
@@ -365,6 +374,7 @@ class ClientAgentService(Service):
                 **declared_environment,
                 **task_parameters,
                 **auth_environment,
+                **ai_environment,
             }.items()
         }
         dispatch_payload = {
@@ -389,15 +399,17 @@ class ClientAgentService(Service):
                 command=display_command,
                 timeout=timeout,
                 status='PENDING',
-                dispatch_payload=dispatch_payload,
+                dispatch_payload=seal_dispatch_payload(dispatch_payload),
             )
             task_id = agent_task.id
             dispatch_payload["task_id"] = task_id
+            dispatch_payload = seal_dispatch_payload(dispatch_payload)
             AgentTask.objects.filter(id=task_id).update(dispatch_payload=dispatch_payload)
             
             data.set_outputs('task_id', task_id)
             data.set_outputs('_dispatch_time', timezone.now().isoformat())
         except Exception as e:
+            revoke_platform_token(platform_token_id)
             data.outputs.ex_data = str(e)
             return False
         
@@ -415,8 +427,13 @@ class ClientAgentService(Service):
                 error_message=str(e),
                 finished_at=timezone.now()
             )
+            revoke_platform_token(platform_token_id)
             data.outputs.ex_data = str(e)
             return False
+
+    def _finish_schedule(self, data):
+        revoke_platform_token(data.get_one_of_outputs('_platform_token_id'))
+        self.finish_schedule()
 
     def schedule(self, data, parent_data, callback_data=None):
         from client_agents.models import AgentTask, AgentWorkspace
@@ -425,14 +442,14 @@ class ClientAgentService(Service):
         task_id = data.get_one_of_outputs('task_id')
         if not task_id:
             data.outputs.ex_data = 'No task ID found'
-            self.finish_schedule()
+            self._finish_schedule(data)
             return False
         
         try:
             task = AgentTask.objects.get(id=task_id)
         except AgentTask.DoesNotExist:
             data.outputs.ex_data = 'Task not found in database'
-            self.finish_schedule()
+            self._finish_schedule(data)
             return False
         
         status = task.status
@@ -460,7 +477,7 @@ class ClientAgentService(Service):
             data.outputs.ex_data = task.error_message
             data.set_outputs('_hb_timeout_miss_count', 0)
             data.set_outputs('_hb_last_seen_heartbeat', '')
-            self.finish_schedule()
+            self._finish_schedule(data)
             return status == 'COMPLETED'
         
         if status in ['PENDING', 'DISPATCHED', 'RUNNING']:
@@ -492,7 +509,7 @@ class ClientAgentService(Service):
                             data.outputs.ex_data = 'Task heartbeat timeout'
                             data.set_outputs('_hb_timeout_miss_count', 0)
                             data.set_outputs('_hb_last_seen_heartbeat', '')
-                            self.finish_schedule()
+                            self._finish_schedule(data)
                             return False
                     else:
                         # 未超时则立即恢复
@@ -523,7 +540,7 @@ class ClientAgentService(Service):
                         data.outputs.ex_data = f'Task timed out after {timeout} seconds'
                         data.set_outputs('_hb_timeout_miss_count', 0)
                         data.set_outputs('_hb_last_seen_heartbeat', '')
-                        self.finish_schedule()
+                        self._finish_schedule(data)
                         return False
                 except (ValueError, TypeError):
                     pass
