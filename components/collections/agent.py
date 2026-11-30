@@ -365,9 +365,26 @@ class ClientAgentService(Service):
             return False
         data.set_outputs('_platform_token_id', platform_token_id)
 
+        system_environment = {}
+        if pipeline_id:
+            system_environment["TASKNEXUS_PIPELINE_ID"] = str(pipeline_id)
+            try:
+                from tasks.models import TaskInstance
+
+                task_instance_id = (
+                    TaskInstance.objects.filter(pipeline_id=pipeline_id)
+                    .values_list("id", flat=True)
+                    .first()
+                )
+                if task_instance_id:
+                    system_environment["TASKNEXUS_TASK_ID"] = str(task_instance_id)
+            except Exception:
+                pass
+
         merged_environment = {
             key: self._stringify_environment_value(value)
             for key, value in {
+                **system_environment,
                 **webhook_data,
                 **project_environment,
                 **base_environment,
