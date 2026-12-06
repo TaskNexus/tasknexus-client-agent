@@ -111,7 +111,7 @@ class WorkspaceAcquireService(Service):
             return locked
 
     def _dispatch_workspace_prepare_task(self, data, workspace):
-        from client_agents.ai_environment import seal_dispatch_payload
+        from client_agents.dispatch_security import seal_dispatch_payload
         from client_agents.models import AgentTask
 
         agent = workspace.agent
@@ -194,7 +194,7 @@ class WorkspaceAcquireService(Service):
         return f"{normalized}_{uuid4().hex}"
 
     def _dispatch_sandbox_prepare_task(self, data, agent, workspace_name):
-        from client_agents.ai_environment import seal_dispatch_payload
+        from client_agents.dispatch_security import seal_dispatch_payload
         from client_agents.models import AgentTask
 
         pipeline_id = data.get_one_of_outputs("_pipeline_id", "")

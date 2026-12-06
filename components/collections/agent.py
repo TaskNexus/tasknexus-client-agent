@@ -5,7 +5,7 @@ from pipeline.component_framework.component import Component
 from pipeline.core.flow.activity import Service, StaticIntervalGenerator
 from pipeline.core.flow.io import StringItemSchema, ObjectItemSchema
 from components.schemas import ExtendedArraySchema, ExtendedStringSchema, ExtendedObjectSchema
-from client_agents.ai_environment import build_ai_dispatch_environment, revoke_platform_token, seal_dispatch_payload
+from client_agents.dispatch_security import seal_dispatch_payload
 from client_agents.dispatch_stream import publish_dispatch_event
 from workflows.workspace import (
     WORKSPACE_MODE_NONE,
@@ -366,16 +366,9 @@ class ClientAgentService(Service):
         base_environment = self._normalize_env_parameters(agent.environment)
         try:
             auth_environment = self._build_required_auth_environment(pipeline_id)
-            ai_environment, platform_token_id = build_ai_dispatch_environment(
-                project_id=data.get_one_of_outputs('_project_id'),
-                pipeline_id=pipeline_id,
-                parameters=task_parameters,
-                timeout=timeout,
-            )
         except Exception as exc:
             data.outputs.ex_data = str(exc)
             return False
-        data.set_outputs('_platform_token_id', platform_token_id)
 
         system_environment = {}
         if pipeline_id:
@@ -403,7 +396,6 @@ class ClientAgentService(Service):
                 **declared_environment,
                 **task_parameters,
                 **auth_environment,
-                **ai_environment,
             }.items()
         }
         dispatch_payload = {
@@ -438,7 +430,6 @@ class ClientAgentService(Service):
             data.set_outputs('task_id', task_id)
             data.set_outputs('_dispatch_time', timezone.now().isoformat())
         except Exception as e:
-            revoke_platform_token(platform_token_id)
             data.outputs.ex_data = str(e)
             return False
         
@@ -456,12 +447,10 @@ class ClientAgentService(Service):
                 error_message=str(e),
                 finished_at=timezone.now()
             )
-            revoke_platform_token(platform_token_id)
             data.outputs.ex_data = str(e)
             return False
 
     def _finish_schedule(self, data):
-        revoke_platform_token(data.get_one_of_outputs('_platform_token_id'))
         self.finish_schedule()
 
     def schedule(self, data, parent_data, callback_data=None):
