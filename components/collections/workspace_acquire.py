@@ -38,26 +38,19 @@ class WorkspaceAcquireService(Service):
         )
 
     def _get_project_repo_config(self, project_id):
+        from components.client_repo_plugins import get_project_client_repo_config
         from projects.models import Project
 
-        client_repo_url = ""
-        client_repo_ref = "main"
-        client_repo_token = ""
-
         if not project_id:
-            return client_repo_url, client_repo_ref, client_repo_token
+            return "", "main", ""
 
-        try:
-            project = Project.objects.get(id=project_id)
-        except Project.DoesNotExist:
+        project = Project.objects.filter(id=project_id).first()
+        if project is None:
             logger.warning("Project %s not found, skipping repo config", project_id)
-            return client_repo_url, client_repo_ref, client_repo_token
+            return "", "main", ""
 
-        extra_config = project.extra_config or {}
-        client_repo_url = extra_config.get("agent_repo_url", "")
-        client_repo_ref = extra_config.get("agent_repo_ref", "main") or "main"
-        client_repo_token = extra_config.get("agent_repo_token", "")
-        return client_repo_url, client_repo_ref, client_repo_token
+        repo_config = get_project_client_repo_config(project)
+        return repo_config["repo_url"], repo_config["repo_ref"], repo_config["repo_token"]
 
     def _build_prepare_environment(self, agent_environment, pipeline_id):
         from tasks.third_party_accounts import build_required_auth_environment_for_pipeline
@@ -118,12 +111,14 @@ class WorkspaceAcquireService(Service):
             return locked
 
     def _dispatch_workspace_prepare_task(self, data, workspace):
+        from client_agents.ai_environment import seal_dispatch_payload
         from client_agents.models import AgentTask
 
         agent = workspace.agent
+        project_id = data.get_one_of_outputs("_project_id", "")
         client_repo_url = data.get_one_of_outputs("_client_repo_url", "")
         client_repo_ref = data.get_one_of_outputs("_client_repo_ref", "main")
-        client_repo_token = data.get_one_of_outputs("_client_repo_token", "")
+        _, _, client_repo_token = self._get_project_repo_config(project_id)
         pipeline_id = data.get_one_of_outputs("_pipeline_id", "")
         try:
             environment = self._build_prepare_environment(agent.environment, pipeline_id)
@@ -156,7 +151,7 @@ class WorkspaceAcquireService(Service):
                 command="[workspace_prepare]",
                 timeout=300,
                 status="PENDING",
-                dispatch_payload=dispatch_payload,
+                dispatch_payload=seal_dispatch_payload(dispatch_payload),
             )
         except Exception as exc:
             data.outputs.ex_data = f"Failed to create workspace prepare task: {exc}"
@@ -164,12 +159,13 @@ class WorkspaceAcquireService(Service):
 
         data.set_outputs("_prepare_task_id", task.id)
         dispatch_payload["task_id"] = task.id
-        AgentTask.objects.filter(id=task.id).update(dispatch_payload=dispatch_payload)
+        sealed_payload = seal_dispatch_payload(dispatch_payload)
+        AgentTask.objects.filter(id=task.id).update(dispatch_payload=sealed_payload)
         try:
             publish_dispatch_event(
                 task_id=task.id,
                 agent_id=agent.id,
-                payload=dispatch_payload,
+                payload=sealed_payload,
             )
             return True
         except Exception as exc:
@@ -198,12 +194,14 @@ class WorkspaceAcquireService(Service):
         return f"{normalized}_{uuid4().hex}"
 
     def _dispatch_sandbox_prepare_task(self, data, agent, workspace_name):
+        from client_agents.ai_environment import seal_dispatch_payload
         from client_agents.models import AgentTask
 
         pipeline_id = data.get_one_of_outputs("_pipeline_id", "")
+        project_id = data.get_one_of_outputs("_project_id", "")
         client_repo_url = data.get_one_of_outputs("_client_repo_url", "")
         client_repo_ref = data.get_one_of_outputs("_client_repo_ref", "main")
-        client_repo_token = data.get_one_of_outputs("_client_repo_token", "")
+        _, _, client_repo_token = self._get_project_repo_config(project_id)
         try:
             environment = self._build_prepare_environment(agent.environment, pipeline_id)
         except Exception as exc:
@@ -235,7 +233,7 @@ class WorkspaceAcquireService(Service):
                 command="[sandbox_prepare]",
                 timeout=300,
                 status="PENDING",
-                dispatch_payload=dispatch_payload,
+                dispatch_payload=seal_dispatch_payload(dispatch_payload),
             )
         except Exception as exc:
             data.outputs.ex_data = f"Failed to create sandbox prepare task: {exc}"
@@ -243,12 +241,13 @@ class WorkspaceAcquireService(Service):
 
         data.set_outputs("_prepare_task_id", task.id)
         dispatch_payload["task_id"] = task.id
-        AgentTask.objects.filter(id=task.id).update(dispatch_payload=dispatch_payload)
+        sealed_payload = seal_dispatch_payload(dispatch_payload)
+        AgentTask.objects.filter(id=task.id).update(dispatch_payload=sealed_payload)
         try:
             publish_dispatch_event(
                 task_id=task.id,
                 agent_id=agent.id,
-                payload=dispatch_payload,
+                payload=sealed_payload,
             )
             return True
         except Exception as exc:
@@ -310,13 +309,13 @@ class WorkspaceAcquireService(Service):
         pipeline_id = parent_data.get_one_of_inputs("pipeline_id", "")
         project_id = parent_data.get_one_of_inputs("project_id", "")
 
-        client_repo_url, client_repo_ref, client_repo_token = self._get_project_repo_config(project_id)
+        client_repo_url, client_repo_ref, _ = self._get_project_repo_config(project_id)
         data.set_outputs("_pipeline_id", pipeline_id)
+        data.set_outputs("_project_id", project_id)
         data.set_outputs("_timeout", timeout)
         data.set_outputs("_wait_start_time", timezone.now())
         data.set_outputs("_client_repo_url", client_repo_url)
         data.set_outputs("_client_repo_ref", client_repo_ref)
-        data.set_outputs("_client_repo_token", client_repo_token)
         data.set_outputs("_resource_type", "none")
         self._set_system_outputs(
             data,

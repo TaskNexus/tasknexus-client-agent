@@ -266,18 +266,18 @@ class ClientAgentService(Service):
             data.outputs.ex_data = f'Unsupported code language: {code.get("language")}'
             return False
 
-        # 从项目配置读取仓库信息
         client_repo_url = ''
         client_repo_ref = 'main'
-        client_repo_token = ''
         project_environment = {}
         if project_id:
             try:
+                from components.client_repo_plugins import get_project_client_repo_config
+
                 project = Project.objects.get(id=project_id)
                 extra_config = project.extra_config or {}
-                client_repo_url = extra_config.get('agent_repo_url', '')
-                client_repo_ref = extra_config.get('agent_repo_ref', 'main')
-                client_repo_token = extra_config.get('agent_repo_token', '')
+                repo_config = get_project_client_repo_config(project)
+                client_repo_url = repo_config['repo_url']
+                client_repo_ref = repo_config['repo_ref']
                 project_environment = self._collect_project_global_environment(extra_config)
             except Project.DoesNotExist:
                 pass
@@ -295,7 +295,6 @@ class ClientAgentService(Service):
         data.set_outputs('_project_id', project_id)
         data.set_outputs('_client_repo_url', client_repo_url)
         data.set_outputs('_client_repo_ref', client_repo_ref)
-        data.set_outputs('_client_repo_token', client_repo_token)
         data.set_outputs('_project_environment', self._normalize_env_parameters(project_environment))
         data.set_outputs('_declared_environment', self._normalize_env_parameters(declared_environment))
         data.set_outputs('_parameters', self._normalize_env_parameters(parameters))
@@ -346,7 +345,20 @@ class ClientAgentService(Service):
         pipeline_id = data.get_one_of_outputs('_pipeline_id', '')
         client_repo_url = data.get_one_of_outputs('_client_repo_url', '')
         client_repo_ref = data.get_one_of_outputs('_client_repo_ref', 'main')
-        client_repo_token = data.get_one_of_outputs('_client_repo_token', '')
+        project_id = data.get_one_of_outputs('_project_id')
+        client_repo_token = ''
+        if project_id:
+            from components.client_repo_plugins import get_project_client_repo_config
+            from projects.models import Project
+
+            project = Project.objects.filter(id=project_id).first()
+            if project is not None:
+                repo_config = get_project_client_repo_config(project)
+                if not client_repo_url:
+                    client_repo_url = repo_config['repo_url']
+                if not client_repo_ref:
+                    client_repo_ref = repo_config['repo_ref']
+                client_repo_token = repo_config['repo_token']
         webhook_data = {"webhook_payload": self._normalize_env_parameters(data.get_one_of_outputs('_tn_webhook_data', {}))}
         project_environment = self._normalize_env_parameters(data.get_one_of_outputs('_project_environment', {}))
         declared_environment = self._normalize_env_parameters(data.get_one_of_outputs('_declared_environment', {}))
