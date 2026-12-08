@@ -473,9 +473,11 @@ class ClientAgentService(Service):
         status = task.status
         
         if status == 'CANCELLED':
+            data.outputs.ex_data = task.error_message or '任务已取消'
             data.set_outputs('_hb_timeout_miss_count', 0)
             data.set_outputs('_hb_last_seen_heartbeat', '')
-            return True
+            self._finish_schedule(data)
+            return False
         
         if status in ['COMPLETED', 'FAILED', 'TIMEOUT']:
             normalized_result = task.result if isinstance(task.result, dict) else {}
