@@ -78,6 +78,21 @@ class ClientAgentService(Service):
         return str(value)
 
     @classmethod
+    def _merge_environments(cls, layers, *, case_insensitive=False):
+        merged = {}
+        canonical_keys = {}
+        for layer in layers:
+            for key, value in layer.items():
+                if case_insensitive:
+                    canonical_key = key.upper()
+                    existing_key = canonical_keys.get(canonical_key)
+                    if existing_key is not None and existing_key != key:
+                        del merged[existing_key]
+                    canonical_keys[canonical_key] = key
+                merged[key] = cls._stringify_environment_value(value)
+        return merged
+
+    @classmethod
     def _collect_declared_environment(cls, parent_data):
         raw_inputs = getattr(parent_data, 'inputs', {}) or {}
         if not isinstance(raw_inputs, dict):
@@ -386,18 +401,18 @@ class ClientAgentService(Service):
             except Exception:
                 pass
 
-        merged_environment = {
-            key: self._stringify_environment_value(value)
-            for key, value in {
-                **system_environment,
-                **webhook_data,
-                **project_environment,
-                **base_environment,
-                **declared_environment,
-                **task_parameters,
-                **auth_environment,
-            }.items()
-        }
+        merged_environment = self._merge_environments(
+            (
+                system_environment,
+                webhook_data,
+                project_environment,
+                base_environment,
+                declared_environment,
+                task_parameters,
+                auth_environment,
+            ),
+            case_insensitive=agent.platform.strip().lower() == 'windows',
+        )
         dispatch_payload = {
             "type": "task_dispatch",
             "task_id": None,
