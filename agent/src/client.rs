@@ -92,13 +92,6 @@ pub enum ServerMessage {
         #[serde(default = "default_tail_bytes")]
         tail_bytes: u64,
     },
-    WorkspaceMcpCall {
-        request_id: String,
-        workspace_name: String,
-        tool: String,
-        #[serde(default)]
-        arguments: serde_json::Value,
-    },
 }
 
 fn default_ref() -> String {
@@ -167,14 +160,6 @@ pub enum ClientMessage {
         file_path: String,
         total_size: u64,
         truncated: bool,
-        error: String,
-    },
-    WorkspaceMcpResult {
-        request_id: String,
-        ok: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        result: Option<serde_json::Value>,
-        #[serde(default)]
         error: String,
     },
 }
@@ -598,22 +583,6 @@ impl AgentClient {
         .await
     }
 
-    pub async fn send_workspace_mcp_result(
-        &self,
-        request_id: String,
-        ok: bool,
-        result: Option<serde_json::Value>,
-        error: String,
-    ) -> Result<()> {
-        self.send_control_message(ClientMessage::WorkspaceMcpResult {
-            request_id,
-            ok,
-            result,
-            error,
-        })
-        .await
-    }
-
     /// 运行客户端主循环
     pub async fn run<F, G, H, K, I, J, Fut1, Fut2, Fut3, Fut3b, Fut4, Fut5>(
         &self,
@@ -1022,60 +991,6 @@ impl AgentClient {
                 tokio::spawn(async move {
                     client.handle_fetch_agent_log(request_id, tail_bytes).await;
                 });
-            }
-            ServerMessage::WorkspaceMcpCall {
-                request_id,
-                workspace_name,
-                tool,
-                arguments,
-            } => {
-                let client = self.clone();
-                tokio::spawn(async move {
-                    client
-                        .handle_workspace_mcp_call(request_id, workspace_name, tool, arguments)
-                        .await;
-                });
-            }
-        }
-    }
-
-    async fn handle_workspace_mcp_call(
-        &self,
-        request_id: String,
-        workspace_name: String,
-        tool: String,
-        arguments: serde_json::Value,
-    ) {
-        let workspaces_path = self.config.workspaces_path.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            crate::workspace_mcp::execute_workspace_mcp_tool(
-                &workspaces_path,
-                &workspace_name,
-                &tool,
-                &arguments,
-            )
-        })
-        .await;
-        match outcome {
-            Ok(Ok(value)) => {
-                let _ = self
-                    .send_workspace_mcp_result(request_id, true, Some(value), String::new())
-                    .await;
-            }
-            Ok(Err(message)) => {
-                let _ = self
-                    .send_workspace_mcp_result(request_id, false, None, message)
-                    .await;
-            }
-            Err(join_err) => {
-                let _ = self
-                    .send_workspace_mcp_result(
-                        request_id,
-                        false,
-                        None,
-                        format!("工作区工具执行异常：{}", join_err),
-                    )
-                    .await;
             }
         }
     }
