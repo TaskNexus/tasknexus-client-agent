@@ -166,6 +166,12 @@ pub fn install_service(service_name: &str, config_path: &Path) -> Result<(), Box
     <string>{svc_name}</string>
   </array>
 
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>{home}</string>
+  </dict>
+
   <key>RunAtLoad</key>
   <true/>
 
@@ -204,6 +210,7 @@ pub fn install_service(service_name: &str, config_path: &Path) -> Result<(), Box
         exe = exe_path,
         config = config_str,
         svc_name = service_name,
+        home = home,
         stdout_log = stdout_log,
         stderr_log = stderr_log,
     );

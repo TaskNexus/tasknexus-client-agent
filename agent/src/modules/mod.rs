@@ -2,7 +2,7 @@ pub mod installer;
 pub mod shims;
 pub mod supervisor;
 
-use crate::config::AgentConfig;
+use crate::config::{absolutize_path, AgentConfig};
 use crate::error::Result;
 use crate::persisted_state::AgentIdentity;
 use crate::self_update;
@@ -52,7 +52,7 @@ pub struct ModuleManager {
 
 impl ModuleManager {
     pub fn new(config: AgentConfig, identity: AgentIdentity) -> Self {
-        let modules_root = config.modules_root_dir();
+        let modules_root = absolutize_path(&config.modules_root_dir());
         let manager = Self {
             config,
             identity,

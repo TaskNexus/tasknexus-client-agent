@@ -2,7 +2,7 @@ use crate::error::{AgentError, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::UdpSocket;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use sysinfo::System;
 use url::Url;
 
@@ -63,18 +63,75 @@ pub fn normalized_arch() -> &'static str {
     }
 }
 
+pub fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(unix)]
+fn unix_passwd_home_dir() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let uid = unsafe { libc::geteuid() };
+    let mut buffer_size = 1024usize;
+    loop {
+        let mut passwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut buffer = vec![0u8; buffer_size];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                passwd.as_mut_ptr(),
+                buffer.as_mut_ptr() as *mut libc::c_char,
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if status == 0 {
+            if result.is_null() {
+                return None;
+            }
+            let dir_ptr = unsafe { (*result).pw_dir };
+            if dir_ptr.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(dir_ptr) }.to_bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            return Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)));
+        }
+        if status == libc::ERANGE && buffer_size < 65536 {
+            buffer_size *= 2;
+            continue;
+        }
+        return None;
+    }
+}
+
 pub fn user_home_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home);
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return absolutize_path(Path::new(trimmed));
         }
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.trim().is_empty() {
-            return PathBuf::from(profile);
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            return absolutize_path(Path::new(trimmed));
         }
     }
-    PathBuf::from(".")
+    #[cfg(unix)]
+    if let Some(passwd_home) = unix_passwd_home_dir() {
+        return absolutize_path(&passwd_home);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 impl AgentConfig {
@@ -241,4 +298,25 @@ pub fn load_config(config_file: PathBuf) -> Result<AgentConfig> {
         return Err(AgentError::Config(format!("配置文件不存在: {:?}", config_file)));
     }
     AgentConfig::from_file(&config_file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolutize_path_resolves_relative_and_keeps_absolute() {
+        let relative = Path::new(".tasknexus/modules");
+        let resolved = absolutize_path(relative);
+        assert!(resolved.is_absolute());
+        assert!(resolved.ends_with(relative));
+
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(absolutize_path(&cwd), cwd);
+    }
+
+    #[test]
+    fn user_home_dir_returns_absolute_path() {
+        assert!(user_home_dir().is_absolute());
+    }
 }

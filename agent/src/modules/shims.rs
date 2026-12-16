@@ -1,3 +1,4 @@
+use crate::config::absolutize_path;
 use crate::error::{AgentError, Result};
 #[cfg(not(windows))]
 use crate::self_update::ensure_executable;
@@ -6,7 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn rebuild_shims(modules_root: &Path, active_bins: &BTreeMap<String, PathBuf>) -> Result<()> {
-    let bin_dir = modules_root.join("bin");
+    let abs_modules_root = absolutize_path(modules_root);
+    let bin_dir = abs_modules_root.join("bin");
     fs::create_dir_all(&bin_dir)?;
     let bin_dir_str = bin_dir.to_string_lossy().into_owned();
     let mut expected_files: HashSet<String> = HashSet::new();
@@ -15,7 +17,8 @@ pub fn rebuild_shims(modules_root: &Path, active_bins: &BTreeMap<String, PathBuf
         if !is_safe_bin_name(name) {
             return Err(AgentError::Execution(format!("非法的命令名: {}", name)));
         }
-        let target_str = target.to_string_lossy().into_owned();
+        let abs_target = absolutize_path(target);
+        let target_str = abs_target.to_string_lossy().into_owned();
         #[cfg(windows)]
         {
             let file_name = format!("{}.cmd", name);
@@ -121,5 +124,57 @@ mod tests {
         rebuild_shims(&root, &BTreeMap::new()).unwrap();
         assert_eq!(fs::read_dir(root.join("bin")).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relative_paths_produce_absolute_shims_runnable_from_other_cwd() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_name = format!("tn-rel-shim-test-{}", stamp);
+        let cwd = std::env::current_dir().unwrap();
+        let abs_root = cwd.join(&dir_name);
+        let rel_root = PathBuf::from(&dir_name);
+        fs::create_dir_all(&abs_root).unwrap();
+
+        #[cfg(windows)]
+        let (rel_target, shim_file) = {
+            let rel = rel_root.join("run.cmd");
+            fs::write(abs_root.join("run.cmd"), "@echo off\r\necho ok-%1\r\n").unwrap();
+            (rel, abs_root.join("bin").join("rel-tool.cmd"))
+        };
+        #[cfg(not(windows))]
+        let (rel_target, shim_file) = {
+            let rel = rel_root.join("run.sh");
+            let abs_script = abs_root.join("run.sh");
+            fs::write(&abs_script, "#!/bin/sh\necho ok-$1\n").unwrap();
+            ensure_executable(&abs_script).unwrap();
+            (rel, abs_root.join("bin").join("rel-tool"))
+        };
+
+        let mut bins = BTreeMap::new();
+        bins.insert("rel-tool".to_string(), rel_target);
+        rebuild_shims(&rel_root, &bins).unwrap();
+
+        let shim_content = fs::read_to_string(&shim_file).unwrap();
+        assert!(shim_content.contains(&abs_root.join("bin").to_string_lossy().into_owned()));
+
+        #[cfg(windows)]
+        let output = Command::new("cmd")
+            .current_dir(std::env::temp_dir())
+            .args(["/c", shim_file.to_str().unwrap(), "pass"])
+            .output()
+            .unwrap();
+        #[cfg(not(windows))]
+        let output = Command::new(&shim_file)
+            .current_dir(std::env::temp_dir())
+            .arg("pass")
+            .output()
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&abs_root);
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok-pass");
     }
 }
