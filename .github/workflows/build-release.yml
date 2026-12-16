@@ -22,18 +22,26 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            module_os: windows
+            module_arch: x64
             agent_artifact_name: tasknexus-agent.exe
             agent_asset_name: tasknexus-agent-windows-x86_64.exe
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            module_os: linux
+            module_arch: x64
             agent_artifact_name: tasknexus-agent
             agent_asset_name: tasknexus-agent-linux-amd64
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
+            module_os: linux
+            module_arch: arm64
             agent_artifact_name: tasknexus-agent
             agent_asset_name: tasknexus-agent-linux-arm64
           - os: macos-latest
             target: aarch64-apple-darwin
+            module_os: darwin
+            module_arch: arm64
             agent_artifact_name: tasknexus-agent
             agent_asset_name: tasknexus-agent-macos-arm64
 
@@ -122,10 +130,48 @@ jobs:
         run: mkdir -p dist
         shell: bash
 
-      - name: Copy artifacts
+      - name: Copy and package module artifacts
         run: |
           cp "agent/target/${{ matrix.target }}/release/${{ matrix.agent_artifact_name }}" "dist/${{ matrix.agent_asset_name }}"
+          RAW_VERSION="${{ github.ref_name }}"
+          if [[ "$RAW_VERSION" != v* ]]; then RAW_VERSION="${{ inputs.version || 'dev' }}"; fi
+          MODULE_VERSION="${RAW_VERSION#v}"
+          STAGE_DIR="stage-module"
+          rm -rf "$STAGE_DIR" && mkdir -p "$STAGE_DIR"
+          cp "agent/target/${{ matrix.target }}/release/${{ matrix.agent_artifact_name }}" "$STAGE_DIR/${{ matrix.agent_artifact_name }}"
+          cat > "$STAGE_DIR/module.json" <<EOF
+          {
+            "id": "agent.core",
+            "kind": "tool",
+            "version": "${MODULE_VERSION}",
+            "os": "${{ matrix.module_os }}",
+            "arch": "${{ matrix.module_arch }}",
+            "bins": {},
+            "entry": [],
+            "check": []
+          }
+          EOF
+          tar -czf "dist/agent.core-${MODULE_VERSION}-${{ matrix.module_os }}-${{ matrix.module_arch }}.tar.gz" -C "$STAGE_DIR" .
         shell: bash
+
+      - name: Publish module package (optional)
+        if: env.TASKNEXUS_SERVER_URL != '' && env.TASKNEXUS_PAT != ''
+        env:
+          TASKNEXUS_SERVER_URL: ${{ secrets.TASKNEXUS_SERVER_URL }}
+          TASKNEXUS_PAT: ${{ secrets.TASKNEXUS_PAT }}
+        shell: bash
+        run: |
+          RAW_VERSION="${{ github.ref_name }}"
+          if [[ "$RAW_VERSION" != v* ]]; then RAW_VERSION="${{ inputs.version || 'dev' }}"; fi
+          MODULE_VERSION="${RAW_VERSION#v}"
+          PKG="dist/agent.core-${MODULE_VERSION}-${{ matrix.module_os }}-${{ matrix.module_arch }}.tar.gz"
+          curl -fsSL -X POST "${TASKNEXUS_SERVER_URL%/}/api/client-agents/modules/artifacts/upload/" \
+            -H "Authorization: Bearer ${TASKNEXUS_PAT}" \
+            -F "module_id=agent.core" \
+            -F "version=${MODULE_VERSION}" \
+            -F "os=${{ matrix.module_os }}" \
+            -F "arch=${{ matrix.module_arch }}" \
+            -F "file=@${PKG}"
 
       - name: Verify build
         run: |
@@ -140,6 +186,7 @@ jobs:
           name: ${{ matrix.agent_asset_name }}
           path: |
             dist/${{ matrix.agent_asset_name }}
+            dist/agent.core-*.tar.gz
           retention-days: 30
 
       - name: Upload config example (once)

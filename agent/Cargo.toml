@@ -1,6 +1,6 @@
 [package]
 name = "tasknexus-agent"
-version = "0.2.11"
+version = "0.3.0"
 edition = "2021"
 description = "TaskNexus 客户端代理 - 连接到 TaskNexus 服务器执行远程任务"
 license = "MIT"
@@ -27,6 +27,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 sha2 = "0.10"
 base64 = "0.22"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
+flate2 = "1"
+tar = "0.4"
+portable-pty = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"

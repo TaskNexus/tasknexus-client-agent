@@ -9,19 +9,21 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{mpsc, watch, Mutex, RwLock};
 use tokio::time::{interval, Duration, Instant};
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::{fmt, EnvFilter};
 
 use tasknexus_agent::{
+    auth_pty::AuthPtyManager,
     client::{
-        AgentClient, AgentRestartData, AgentUpdateData, StateSyncAction, StateSyncPayload,
-        StateSyncTask, TaskDispatchData, TaskStateAckData,
+        AgentClient, AgentRestartData, ClientMessage, ControlEvent, StateSyncAction,
+        StateSyncPayload, StateSyncTask, TaskDispatchData, TaskStateAckData,
     },
     config::{load_config, AgentConfig},
     executor::TaskRunner,
-    persisted_state::PersistedStateStore,
+    modules::ModuleManager,
+    persisted_state::{ensure_enrolled, AgentIdentity, PersistedStateStore},
     self_update,
     service,
 };
@@ -605,32 +607,34 @@ fn setup_logging(log_level: &str, log_file: Option<&PathBuf>) -> Option<tracing_
     }
 }
 
-/// Agent 主结构
 struct Agent {
     config: AgentConfig,
+    identity: AgentIdentity,
     task_runner: TaskRunner,
     client: AgentClient,
-    /// Maps task_id -> (workspace_name, cancel_sender, local_log_path)
+    modules: ModuleManager,
     running_tasks: Arc<RwLock<HashMap<i64, (String, watch::Sender<bool>, PathBuf)>>>,
     persisted_state: Arc<Mutex<PersistedStateStore>>,
-    update_in_progress: Arc<RwLock<bool>>,
 }
 
 impl Agent {
     fn new(
         config: AgentConfig,
+        identity: AgentIdentity,
         persisted_state: PersistedStateStore,
     ) -> Self {
         let task_runner = TaskRunner::new(config.workspaces_path.clone(), config.proxy_env());
-        let client = AgentClient::new(config.clone());
+        let client = AgentClient::new(config.clone(), identity.clone());
+        let modules = ModuleManager::new(config.clone(), identity.clone());
 
         Self {
             config,
+            identity,
             task_runner,
             client,
+            modules,
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
             persisted_state: Arc::new(Mutex::new(persisted_state)),
-            update_in_progress: Arc::new(RwLock::new(false)),
         }
     }
 
@@ -779,9 +783,6 @@ impl Agent {
                                 })
                                 .await;
                             }
-                            StateSyncPayload::AgentUpdate { task_id, download_url } => {
-                                self.handle_agent_update(AgentUpdateData { task_id, download_url }).await;
-                            }
                             StateSyncPayload::AgentRestart { task_id } => {
                                 self.handle_agent_restart(AgentRestartData { task_id }).await;
                             }
@@ -850,24 +851,141 @@ impl Agent {
     }
 
     async fn start(self) -> Result<(), Box<dyn std::error::Error>> {
-        info!("Starting TaskNexus Agent: {}", self.config.name);
+        info!("启动 TaskNexus Agent: {} (id={})", self.identity.name, self.identity.agent_id);
         info!("Server: {}", self.config.server);
         info!("Workspaces path: {:?}", self.config.workspaces_path);
 
-        // 确保工作目录存在
         std::fs::create_dir_all(&self.config.workspaces_path)?;
+        let modules_bin = self.modules.modules_bin();
+        std::fs::create_dir_all(&modules_bin)?;
+
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<ClientMessage>();
+        let client_outbound = self.client.clone();
+        tokio::spawn(async move {
+            while let Some(message) = outbound_rx.recv().await {
+                if let Err(error) = client_outbound.send_message(message).await {
+                    warn!("发送控制消息失败: {}", error);
+                }
+            }
+        });
+        let auth_pty = AuthPtyManager::new(modules_bin, outbound_tx);
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<ControlEvent>();
+        self.client.set_event_sender(event_tx).await;
 
         let agent = Arc::new(self);
+        let agent_events = agent.clone();
+        tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                match event {
+                    ControlEvent::ModulesDesired {
+                        digest: _,
+                        payload,
+                        signature,
+                    } => {
+                        let agent_ref = agent_events.clone();
+                        tokio::spawn(async move {
+                            let has_running = !agent_ref.running_tasks.read().await.is_empty();
+                            match agent_ref.modules.reconcile(&payload, &signature, has_running).await {
+                                Ok((digest, reported, restart_required)) => {
+                                    agent_ref
+                                        .client
+                                        .update_modules_snapshot(digest.clone(), reported.clone())
+                                        .await;
+                                    let _ = agent_ref
+                                        .client
+                                        .send_message(ClientMessage::ModulesStatus {
+                                            digest,
+                                            modules: reported,
+                                        })
+                                        .await;
+                                    if restart_required {
+                                        info!("agent.core 已更新，准备退出以由服务管理器重启");
+                                        agent_ref.modules.shutdown_all().await;
+                                        tokio::time::sleep(Duration::from_millis(700)).await;
+                                        std::process::exit(42);
+                                    }
+                                }
+                                Err(error) => {
+                                    error!("拒绝或执行期望模块状态失败: {}", error);
+                                }
+                            }
+                        });
+                    }
+                    ControlEvent::ModuleAction {
+                        request_id,
+                        module_id,
+                        action,
+                        params,
+                    } => {
+                        let agent_ref = agent_events.clone();
+                        tokio::spawn(async move {
+                            let response = match agent_ref
+                                .modules
+                                .invoke_action(&module_id, &action, &params)
+                                .await
+                            {
+                                Ok(result) => ClientMessage::ModuleActionResult {
+                                    request_id,
+                                    module_id,
+                                    ok: true,
+                                    result,
+                                    error: String::new(),
+                                },
+                                Err(error) => ClientMessage::ModuleActionResult {
+                                    request_id,
+                                    module_id,
+                                    ok: false,
+                                    result: serde_json::json!({}),
+                                    error: error.to_string(),
+                                },
+                            };
+                            let _ = agent_ref.client.send_message(response).await;
+                        });
+                    }
+                    ControlEvent::AuthSessionStart {
+                        session_id,
+                        argv,
+                        home,
+                        env,
+                        timeout,
+                    } => {
+                        let pty_ref = auth_pty.clone();
+                        tokio::spawn(async move {
+                            pty_ref.start(session_id, argv, home, env, timeout).await;
+                        });
+                    }
+                    ControlEvent::AuthSessionInput { session_id, data } => {
+                        auth_pty.send_input(&session_id, &data).await;
+                    }
+                    ControlEvent::AuthSessionCancel { session_id } => {
+                        auth_pty.cancel(&session_id).await;
+                    }
+                }
+            }
+        });
+
+        let agent_health = agent.clone();
+        tokio::spawn(async move {
+            let mut ticker = interval(Duration::from_secs(30));
+            loop {
+                ticker.tick().await;
+                agent_health.modules.refresh_health().await;
+                let (digest, reported) = agent_health.modules.snapshot().await;
+                agent_health
+                    .client
+                    .update_modules_snapshot(digest, reported)
+                    .await;
+            }
+        });
 
         let agent_clone = agent.clone();
         let agent_cancel = agent.clone();
-        let agent_update = agent.clone();
         let agent_restart = agent.clone();
         let agent_sync = agent.clone();
         let agent_ack = agent.clone();
 
-        // 运行客户端
-        agent
+        let run_result = agent
             .client
             .run(
                 move |data| {
@@ -880,12 +998,6 @@ impl Agent {
                     let agent = agent_cancel.clone();
                     async move {
                         agent.handle_task_cancel(task_id).await;
-                    }
-                },
-                move |data| {
-                    let agent = agent_update.clone();
-                    async move {
-                        agent.handle_agent_update(data).await;
                     }
                 },
                 move |data| {
@@ -911,15 +1023,17 @@ impl Agent {
                     move || {
                         let agent = agent.clone();
                         tokio::spawn(async move {
-                            info!("Connected to TaskNexus server");
+                            info!("已连接到 TaskNexus 服务端");
                             agent.send_state_sync_snapshot().await;
                         });
                     }
                 },
-                || warn!("Disconnected from TaskNexus server"),
+                || warn!("与 TaskNexus 服务端断开连接"),
             )
-            .await?;
+            .await;
 
+        agent.modules.shutdown_all().await;
+        run_result?;
         Ok(())
     }
 
@@ -928,18 +1042,6 @@ impl Agent {
         let workspace_name = data.workspace_name.clone();
         let execution_mode = data.execution_mode.clone();
         let command = data.command.clone();
-
-        if *self.update_in_progress.read().await {
-            warn!(
-                "Reject task {} because self-update is currently in progress",
-                task_id
-            );
-            let _ = self
-                .client
-                .send_task_failed(task_id, "Agent is updating; task rejected".to_string())
-                .await;
-            return;
-        }
 
         if execution_mode == "code" {
             let language = data
@@ -1232,170 +1334,6 @@ impl Agent {
         warn!("Task {} not found in running tasks, cannot cancel", task_id);
     }
 
-    async fn handle_agent_update(&self, data: AgentUpdateData) {
-        let task_id = data.task_id;
-
-        {
-            let mut flag = self.update_in_progress.write().await;
-            if *flag {
-                warn!(
-                    "Ignore duplicate self-update task {} because update is already running",
-                    task_id
-                );
-                let _ = self
-                    .client
-                    .send_task_failed(task_id, "Self-update already running".to_string())
-                    .await;
-                return;
-            }
-            *flag = true;
-        }
-
-        let running_count = self.running_tasks.read().await.len();
-        if running_count > 0 {
-            let _ = self
-                .client
-                .send_task_failed(
-                    task_id,
-                    format!(
-                        "Cannot update while {} task(s) are still running",
-                        running_count
-                    ),
-                )
-                .await;
-            *self.update_in_progress.write().await = false;
-            return;
-        }
-
-        if let Err(e) = self.client.send_task_started(task_id).await {
-            error!(
-                "Failed to report self-update start for task {}: {}",
-                task_id, e
-            );
-        }
-
-        self.client.clear_task_log_ack(task_id).await;
-        let log_sync_state = match TaskLogSyncState::new(&self.config.workspaces_path, task_id) {
-            Ok(state) => Arc::new(Mutex::new(state)),
-            Err(e) => {
-                error!(
-                    "Failed to initialize self-update log state for {}: {}",
-                    task_id, e
-                );
-                let _ = self
-                    .client
-                    .send_task_failed(task_id, format!("Failed to initialize task logs: {}", e))
-                    .await;
-                *self.update_in_progress.write().await = false;
-                return;
-            }
-        };
-        {
-            let log_path = log_sync_state.lock().await.local_log_path.clone();
-            let mut store = self.persisted_state.lock().await;
-            store.upsert_running(task_id, "[self_update]".to_string(), log_path);
-        }
-        self.save_persisted_state().await;
-
-        self.append_manual_task_log_line(
-            &log_sync_state,
-            "Starting self-update from latest release",
-            false,
-        )
-        .await;
-
-        match self_update::perform_self_update(data.download_url.as_deref()).await {
-            Ok(update_result) => {
-                self.append_manual_task_log_line(
-                    &log_sync_state,
-                    &format!(
-                        "Binary replaced to version {}. Agent will restart via service manager.",
-                        update_result.target_version
-                    ),
-                    false,
-                )
-                .await;
-
-                let mut result = HashMap::new();
-                result.insert(
-                    "target_version".to_string(),
-                    serde_json::Value::String(update_result.target_version),
-                );
-
-                let fully_synced = self
-                    .flush_task_logs_until_synced(
-                        &log_sync_state,
-                        Duration::from_millis(LOG_FINAL_SYNC_TIMEOUT_MS),
-                    )
-                    .await;
-                if !fully_synced {
-                    warn!(
-                        "Self-update task {} log sync did not fully complete before completion",
-                        task_id
-                    );
-                }
-
-                {
-                    let local_log_path = log_sync_state.lock().await.local_log_path.clone();
-                    let mut store = self.persisted_state.lock().await;
-                    store.mark_completed(
-                        task_id,
-                        "[self_update]".to_string(),
-                        local_log_path,
-                        0,
-                        String::new(),
-                        String::new(),
-                        result.clone(),
-                    );
-                }
-                self.save_persisted_state().await;
-
-                if let Err(e) = self
-                    .client
-                    .send_task_completed(task_id, 0, String::new(), String::new(), result)
-                    .await
-                {
-                    error!(
-                        "Failed to report self-update completion for task {}: {}",
-                        task_id, e
-                    );
-                }
-
-                info!("Binary replaced, exiting for service manager restart...");
-                tokio::time::sleep(Duration::from_millis(700)).await;
-                // 使用非零退出码触发服务管理器的 on-failure 自动重启
-                std::process::exit(42);
-            }
-            Err(e) => {
-                error!("Self-update task {} failed: {}", task_id, e);
-                self.append_manual_task_log_line(
-                    &log_sync_state,
-                    &format!("Self-update failed: {}", e),
-                    true,
-                )
-                .await;
-                {
-                    let local_log_path = log_sync_state.lock().await.local_log_path.clone();
-                    let mut store = self.persisted_state.lock().await;
-                    store.mark_failed(
-                        task_id,
-                        "[self_update]".to_string(),
-                        local_log_path,
-                        format!("Self-update failed: {}", e),
-                    );
-                }
-                self.save_persisted_state().await;
-                let _ = self
-                    .client
-                    .send_task_failed(task_id, format!("Self-update failed: {}", e))
-                    .await;
-            }
-        }
-
-        self.client.clear_task_log_ack(task_id).await;
-        *self.update_in_progress.write().await = false;
-    }
-
     async fn handle_agent_restart(&self, data: AgentRestartData) {
         let task_id = data.task_id;
 
@@ -1509,18 +1447,16 @@ fn main() {
 }
 
 pub async fn run_agent(config_path: PathBuf) {
-    let config = match load_config(config_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("配置加载失败: {}", e);
+    let config = match load_config(config_path.clone()) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("配置加载失败: {}", error);
             std::process::exit(1);
         }
     };
 
-    // 配置日志（_log_guard 必须保持存活，否则文件日志停止写入）
     let _log_guard = setup_logging(&config.log_level, config.log_file.as_ref());
 
-    // 验证配置
     if let Err(errors) = config.validate() {
         for error in errors {
             eprintln!("配置错误: {}", error);
@@ -1528,28 +1464,36 @@ pub async fn run_agent(config_path: PathBuf) {
         std::process::exit(1);
     }
 
-    // 清理上次更新遗留的 .bak 文件
     self_update::cleanup_previous_update();
 
-    let mut persisted_state = match PersistedStateStore::load(&config.workspaces_path) {
+    let identity = match ensure_enrolled(&config, &config_path).await {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            error!("Agent 身份初始化失败: {}", error);
+            eprintln!("Agent 身份初始化失败: {}", error);
+            std::process::exit(1);
+        }
+    };
+
+    let state_dir = config.resolved_state_dir();
+    let mut persisted_state = match PersistedStateStore::load(&state_dir) {
         Ok(store) => store,
-        Err(e) => {
-            error!("Failed to load persisted agent state: {}", e);
+        Err(error) => {
+            error!("加载持久化任务状态失败: {}", error);
             std::process::exit(1);
         }
     };
     if persisted_state.recover_after_restart() {
-        if let Err(e) = persisted_state.save() {
-            error!("Failed to save recovered persisted agent state: {}", e);
+        if let Err(error) = persisted_state.save() {
+            error!("保存恢复后的任务状态失败: {}", error);
             std::process::exit(1);
         }
     }
 
-    // 创建并运行 Agent
-    let agent = Agent::new(config, persisted_state);
+    let agent = Agent::new(config, identity, persisted_state);
 
-    if let Err(e) = agent.start().await {
-        error!("Agent 运行失败: {}", e);
+    if let Err(error) = agent.start().await {
+        error!("Agent 运行失败: {}", error);
         std::process::exit(1);
     }
 }

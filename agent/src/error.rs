@@ -14,6 +14,9 @@ pub enum AgentError {
     #[error("连接错误: {0}")]
     Connection(String),
 
+    #[error("认证被拒绝: {0}")]
+    AuthRejected(String),
+
     #[error("WebSocket 错误: {0}")]
     WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
 
