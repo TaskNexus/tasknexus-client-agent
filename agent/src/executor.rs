@@ -633,18 +633,24 @@ pub struct TaskRunner {
     workspaces_path: PathBuf,
     executor: CommandExecutor,
     base_env: HashMap<String, String>,
+    modules_bin: Option<PathBuf>,
 }
 
 impl TaskRunner {
     pub fn new(workspaces_path: PathBuf, base_env: HashMap<String, String>) -> Self {
-        // 确保工作目录存在
         let _ = std::fs::create_dir_all(&workspaces_path);
 
         Self {
             workspaces_path,
             executor: CommandExecutor::new(3600),
             base_env,
+            modules_bin: None,
         }
+    }
+
+    pub fn with_modules_bin(mut self, modules_bin: PathBuf) -> Self {
+        self.modules_bin = Some(modules_bin);
+        self
     }
 
     async fn ensure_repo_ready<F, Fut>(
@@ -861,18 +867,14 @@ impl TaskRunner {
             return result;
         }
 
-        // 设置环境变量
-        let mut task_env = self.base_env.clone();
-        task_env.insert("TASKNEXUS_TASK_ID".to_string(), task_id.to_string());
-        task_env.insert(
-            "TASKNEXUS_WORKSPACE".to_string(),
-            workspace_name.to_string(),
+        let task_env = build_task_environment(
+            &self.base_env,
+            task_id,
+            workspace_name,
+            environment,
+            self.modules_bin.as_deref(),
+            std::env::var("PATH").ok().as_deref(),
         );
-
-        // 合并任务自定义环境变量，允许覆盖默认代理配置
-        if let Some(env) = environment {
-            task_env.extend(env);
-        }
 
         // Install Python dependencies if needed (before command execution)
         let is_python = if normalized_mode == "code" {
@@ -1216,13 +1218,78 @@ impl TaskRunner {
     }
 }
 
+fn build_task_environment(
+    base_env: &HashMap<String, String>,
+    task_id: i64,
+    workspace_name: &str,
+    custom_env: Option<HashMap<String, String>>,
+    modules_bin: Option<&Path>,
+    inherited_path: Option<&str>,
+) -> HashMap<String, String> {
+    let mut task_env = base_env.clone();
+    task_env.insert("TASKNEXUS_TASK_ID".to_string(), task_id.to_string());
+    task_env.insert("TASKNEXUS_WORKSPACE".to_string(), workspace_name.to_string());
+    if let Some(bin_dir) = modules_bin {
+        task_env.insert(
+            "TASKNEXUS_MODULES_BIN".to_string(),
+            bin_dir.to_string_lossy().into_owned(),
+        );
+    }
+    if let Some(environment) = custom_env {
+        task_env.extend(environment);
+    }
+    if let Some(bin_dir) = modules_bin {
+        let bin_text = bin_dir.to_string_lossy().into_owned();
+        if !bin_text.is_empty() {
+            let separator = if cfg!(windows) { ";" } else { ":" };
+            let existing_path_keys: Vec<String> = task_env
+                .keys()
+                .filter(|key| {
+                    if cfg!(windows) {
+                        key.eq_ignore_ascii_case("PATH")
+                    } else {
+                        key.as_str() == "PATH"
+                    }
+                })
+                .cloned()
+                .collect();
+            let mut current_path = inherited_path.unwrap_or_default().to_string();
+            for key in existing_path_keys {
+                if let Some(value) = task_env.remove(&key) {
+                    current_path = value;
+                }
+            }
+            let already_present = std::env::split_paths(&current_path).any(|entry| {
+                if cfg!(windows) {
+                    entry
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&bin_text)
+                } else {
+                    entry == bin_dir
+                }
+            });
+            let merged_path = if current_path.is_empty() {
+                bin_text
+            } else if already_present {
+                current_path
+            } else {
+                format!("{}{}{}", bin_text, separator, current_path)
+            };
+            task_env.insert("PATH".to_string(), merged_path);
+        }
+    }
+    task_env
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        ExecutionResult, StdoutCapture, TaskRunner, RESULT_BEGIN_MARKER, RESULT_END_MARKER,
+        build_task_environment, ExecutionResult, StdoutCapture, TaskRunner, RESULT_BEGIN_MARKER,
+        RESULT_END_MARKER,
     };
     use std::collections::HashMap;
     use std::fs;
+    use std::path::Path;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -1287,5 +1354,33 @@ mod tests {
         TaskRunner::cleanup_workspace_dir_if_needed(&workspace_dir, true, &result);
 
         assert!(!workspace_dir.exists());
+    }
+
+    #[test]
+    fn build_task_environment_injects_modules_bin_and_merges_path() {
+        let base_env = HashMap::new();
+        let mut custom = HashMap::new();
+        custom.insert("Path".to_string(), r"C:\Tools".to_string());
+        let modules_bin = Path::new(r"D:\tasknexus-agent\modules\bin");
+
+        let env = build_task_environment(
+            &base_env,
+            42,
+            "ws-demo",
+            Some(custom),
+            Some(modules_bin),
+            Some(r"C:\Windows\System32"),
+        );
+
+        assert_eq!(
+            env.get("TASKNEXUS_MODULES_BIN").map(String::as_str),
+            Some(r"D:\tasknexus-agent\modules\bin")
+        );
+        let merged_path = env.get("PATH").unwrap();
+        assert!(merged_path.starts_with(r"D:\tasknexus-agent\modules\bin"));
+        assert!(merged_path.contains(r"C:\Tools"));
+        if cfg!(windows) {
+            assert!(!env.contains_key("Path"));
+        }
     }
 }

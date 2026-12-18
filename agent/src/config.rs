@@ -14,6 +14,7 @@ pub struct AgentConfig {
     pub name: Option<String>,
     pub enrollment_token: Option<String>,
     pub state_dir: Option<PathBuf>,
+    pub modules_dir: Option<PathBuf>,
     pub workspaces_path: PathBuf,
     pub log_level: String,
     pub log_file: Option<PathBuf>,
@@ -34,6 +35,7 @@ impl Default for AgentConfig {
             name: None,
             enrollment_token: None,
             state_dir: None,
+            modules_dir: None,
             workspaces_path: PathBuf::from("./workspaces"),
             log_level: "INFO".to_string(),
             log_file: None,
@@ -63,13 +65,105 @@ pub fn normalized_arch() -> &'static str {
     }
 }
 
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", rest));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 pub fn absolutize_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        return path.to_path_buf();
+    let cleaned = strip_windows_verbatim_prefix(path);
+    if cleaned.is_absolute() {
+        return cleaned;
     }
     std::env::current_dir()
-        .map(|cwd| cwd.join(path))
-        .unwrap_or_else(|_| path.to_path_buf())
+        .map(|cwd| strip_windows_verbatim_prefix(&cwd).join(&cleaned))
+        .unwrap_or(cleaned)
+}
+
+fn windows_system_root() -> PathBuf {
+    for key in ["SystemRoot", "WINDIR"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return strip_windows_verbatim_prefix(Path::new(trimmed));
+            }
+        }
+    }
+    PathBuf::from(r"C:\Windows")
+}
+
+fn windows_program_data_modules_root() -> PathBuf {
+    if let Ok(value) = std::env::var("ProgramData") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return strip_windows_verbatim_prefix(Path::new(trimmed))
+                .join("TaskNexus")
+                .join("modules");
+        }
+    }
+    PathBuf::from(r"C:\ProgramData\TaskNexus\modules")
+}
+
+fn normalize_windows_compare_path(path: &Path) -> String {
+    strip_windows_verbatim_prefix(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+pub fn is_under_windows_system32(path: &Path, system_root: &Path) -> bool {
+    let target = normalize_windows_compare_path(path);
+    let root = normalize_windows_compare_path(system_root);
+    if root.is_empty() {
+        return false;
+    }
+    for subdir in ["system32", "syswow64"] {
+        let prefix = format!("{}/{}", root, subdir);
+        if target == prefix || target.starts_with(&format!("{}/", prefix)) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_windows_system32_path(path: &Path) -> bool {
+    is_under_windows_system32(path, &windows_system_root())
+}
+
+fn resolve_modules_root_dir(
+    explicit: Option<&Path>,
+    executable_dir: Option<&Path>,
+    home_dir: &Path,
+    system_root: &Path,
+    program_data_modules: &Path,
+    is_windows: bool,
+) -> PathBuf {
+    if let Some(configured) = explicit {
+        let trimmed = configured.to_string_lossy();
+        if !trimmed.trim().is_empty() {
+            return absolutize_path(Path::new(trimmed.trim()));
+        }
+    }
+    if is_windows {
+        if let Some(directory) = executable_dir {
+            let normalized = absolutize_path(directory);
+            if !is_under_windows_system32(&normalized, system_root) {
+                return normalized.join("modules");
+            }
+        }
+        return absolutize_path(program_data_modules);
+    }
+    home_dir.join(".tasknexus").join("modules")
 }
 
 #[cfg(unix)]
@@ -137,7 +231,23 @@ pub fn user_home_dir() -> PathBuf {
 impl AgentConfig {
     pub fn from_file(path: &PathBuf) -> Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let config: AgentConfig = serde_yaml::from_str(&content)?;
+        let mut config: AgentConfig = serde_yaml::from_str(&content)?;
+        if let Some(raw_modules_dir) = config.modules_dir.take() {
+            let trimmed = raw_modules_dir.to_string_lossy().trim().to_string();
+            if !trimmed.is_empty() {
+                let candidate = strip_windows_verbatim_prefix(Path::new(&trimmed));
+                let resolved = if candidate.is_absolute() {
+                    candidate
+                } else {
+                    let config_abs = absolutize_path(path);
+                    config_abs
+                        .parent()
+                        .map(|parent| parent.join(&candidate))
+                        .unwrap_or(candidate)
+                };
+                config.modules_dir = Some(absolutize_path(&resolved));
+            }
+        }
         Ok(config)
     }
 
@@ -157,6 +267,12 @@ impl AgentConfig {
         }
         if let Ok(state_dir) = std::env::var("TASKNEXUS_STATE_DIR") {
             config.state_dir = Some(PathBuf::from(state_dir));
+        }
+        if let Ok(modules_dir) = std::env::var("TASKNEXUS_MODULES_DIR") {
+            let trimmed = modules_dir.trim();
+            if !trimmed.is_empty() {
+                config.modules_dir = Some(PathBuf::from(trimmed));
+            }
         }
         if let Ok(path) = std::env::var("TASKNEXUS_WORKSPACES_PATH") {
             config.workspaces_path = PathBuf::from(path);
@@ -203,7 +319,17 @@ impl AgentConfig {
     }
 
     pub fn modules_root_dir(&self) -> PathBuf {
-        user_home_dir().join(".tasknexus").join("modules")
+        let executable_dir = std::env::current_exe()
+            .ok()
+            .and_then(|executable| executable.parent().map(Path::to_path_buf));
+        resolve_modules_root_dir(
+            self.modules_dir.as_deref(),
+            executable_dir.as_deref(),
+            &user_home_dir(),
+            &windows_system_root(),
+            &windows_program_data_modules_root(),
+            cfg!(windows),
+        )
     }
 
     pub fn http_base_url(&self) -> Result<String> {
@@ -318,5 +444,124 @@ mod tests {
     #[test]
     fn user_home_dir_returns_absolute_path() {
         assert!(user_home_dir().is_absolute());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\D:\tasknexus-agent\config.yaml")),
+            PathBuf::from(r"D:\tasknexus-agent\config.yaml")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\modules")),
+            PathBuf::from(r"\\server\share\modules")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"D:\tasknexus-agent\modules")),
+            PathBuf::from(r"D:\tasknexus-agent\modules")
+        );
+    }
+
+    #[test]
+    fn detects_windows_system32_and_syswow64_paths() {
+        let root = Path::new(r"C:\Windows");
+        assert!(is_under_windows_system32(
+            Path::new(r"C:\Windows\system32\config\systemprofile"),
+            root
+        ));
+        assert!(is_under_windows_system32(
+            Path::new("C:/Windows/System32/config/systemprofile/.tasknexus/modules"),
+            root
+        ));
+        assert!(is_under_windows_system32(
+            Path::new(r"C:\Windows\SysWOW64\config\systemprofile"),
+            root
+        ));
+        assert!(!is_under_windows_system32(
+            Path::new(r"D:\tasknexus-agent"),
+            root
+        ));
+        assert!(!is_under_windows_system32(
+            Path::new(r"C:\Users\Administrator"),
+            root
+        ));
+    }
+
+    #[test]
+    fn resolves_windows_modules_root_to_executable_dir_or_fallbacks() {
+        let system_root = Path::new(r"C:\Windows");
+        let program_data = Path::new(r"C:\ProgramData\TaskNexus\modules");
+        let system_home = Path::new(r"C:\Windows\system32\config\systemprofile");
+
+        assert_eq!(
+            resolve_modules_root_dir(
+                None,
+                Some(Path::new(r"D:\tasknexus-agent")),
+                system_home,
+                system_root,
+                program_data,
+                true,
+            ),
+            PathBuf::from(r"D:\tasknexus-agent").join("modules")
+        );
+
+        assert_eq!(
+            resolve_modules_root_dir(
+                None,
+                Some(Path::new(r"C:\Windows\System32")),
+                system_home,
+                system_root,
+                program_data,
+                true,
+            ),
+            PathBuf::from(r"C:\ProgramData\TaskNexus\modules")
+        );
+
+        assert_eq!(
+            resolve_modules_root_dir(
+                Some(Path::new(r"E:\custom-modules")),
+                Some(Path::new(r"D:\tasknexus-agent")),
+                system_home,
+                system_root,
+                program_data,
+                true,
+            ),
+            PathBuf::from(r"E:\custom-modules")
+        );
+
+        assert_eq!(
+            resolve_modules_root_dir(
+                None,
+                Some(Path::new("/usr/local/bin")),
+                Path::new("/home/tester"),
+                system_root,
+                program_data,
+                false,
+            ),
+            PathBuf::from("/home/tester").join(".tasknexus").join("modules")
+        );
+    }
+
+    #[test]
+    fn from_file_resolves_relative_modules_dir_against_config_parent() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("tn-config-modules-dir-{}", stamp));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.yaml");
+        std::fs::write(
+            &config_path,
+            "server: ws://127.0.0.1:8001/ws/agent/\nmodules_dir: ./custom_modules\n",
+        )
+        .unwrap();
+
+        let config = AgentConfig::from_file(&config_path).unwrap();
+        assert_eq!(
+            config.modules_root_dir(),
+            strip_windows_verbatim_prefix(&dir).join("custom_modules")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

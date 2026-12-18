@@ -623,9 +623,10 @@ impl Agent {
         identity: AgentIdentity,
         persisted_state: PersistedStateStore,
     ) -> Self {
-        let task_runner = TaskRunner::new(config.workspaces_path.clone(), config.proxy_env());
-        let client = AgentClient::new(config.clone(), identity.clone());
         let modules = ModuleManager::new(config.clone(), identity.clone());
+        let task_runner = TaskRunner::new(config.workspaces_path.clone(), config.proxy_env())
+            .with_modules_bin(modules.modules_bin());
+        let client = AgentClient::new(config.clone(), identity.clone());
 
         Self {
             config,
@@ -854,6 +855,7 @@ impl Agent {
         info!("启动 TaskNexus Agent: {} (id={})", self.identity.name, self.identity.agent_id);
         info!("Server: {}", self.config.server);
         info!("Workspaces path: {:?}", self.config.workspaces_path);
+        info!("Modules root: {:?}", self.config.modules_root_dir());
 
         std::fs::create_dir_all(&self.config.workspaces_path)?;
         let modules_bin = self.modules.modules_bin();
