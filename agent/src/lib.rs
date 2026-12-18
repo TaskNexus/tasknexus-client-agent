@@ -9,6 +9,7 @@ pub mod error;
 pub mod executor;
 pub mod modules;
 pub mod persisted_state;
+pub mod repo_cache;
 pub mod self_update;
 pub mod service;
 
@@ -16,3 +17,4 @@ pub use client::AgentClient;
 pub use config::AgentConfig;
 pub use error::{AgentError, Result};
 pub use executor::{CommandExecutor, ExecutionResult, TaskRunner};
+pub use repo_cache::RepoCache;

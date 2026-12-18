@@ -16,6 +16,8 @@ pub struct AgentConfig {
     pub state_dir: Option<PathBuf>,
     pub modules_dir: Option<PathBuf>,
     pub workspaces_path: PathBuf,
+    pub repo_cache_enabled: bool,
+    pub repo_cache_dir: Option<PathBuf>,
     pub log_level: String,
     pub log_file: Option<PathBuf>,
     pub heartbeat_interval: u64,
@@ -37,6 +39,8 @@ impl Default for AgentConfig {
             state_dir: None,
             modules_dir: None,
             workspaces_path: PathBuf::from("./workspaces"),
+            repo_cache_enabled: true,
+            repo_cache_dir: None,
             log_level: "INFO".to_string(),
             log_file: None,
             heartbeat_interval: 30,
@@ -248,6 +252,22 @@ impl AgentConfig {
                 config.modules_dir = Some(absolutize_path(&resolved));
             }
         }
+        if let Some(raw_repo_cache_dir) = config.repo_cache_dir.take() {
+            let trimmed = raw_repo_cache_dir.to_string_lossy().trim().to_string();
+            if !trimmed.is_empty() {
+                let candidate = strip_windows_verbatim_prefix(Path::new(&trimmed));
+                let resolved = if candidate.is_absolute() {
+                    candidate
+                } else {
+                    let config_abs = absolutize_path(path);
+                    config_abs
+                        .parent()
+                        .map(|parent| parent.join(&candidate))
+                        .unwrap_or(candidate)
+                };
+                config.repo_cache_dir = Some(absolutize_path(&resolved));
+            }
+        }
         Ok(config)
     }
 
@@ -276,6 +296,19 @@ impl AgentConfig {
         }
         if let Ok(path) = std::env::var("TASKNEXUS_WORKSPACES_PATH") {
             config.workspaces_path = PathBuf::from(path);
+        }
+        if let Ok(enabled) = std::env::var("TASKNEXUS_REPO_CACHE_ENABLED") {
+            match enabled.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "no" | "off" => config.repo_cache_enabled = false,
+                "1" | "true" | "yes" | "on" => config.repo_cache_enabled = true,
+                _ => {}
+            }
+        }
+        if let Ok(cache_dir) = std::env::var("TASKNEXUS_REPO_CACHE_DIR") {
+            let trimmed = cache_dir.trim();
+            if !trimmed.is_empty() {
+                config.repo_cache_dir = Some(PathBuf::from(trimmed));
+            }
         }
         if let Ok(level) = std::env::var("TASKNEXUS_LOG_LEVEL") {
             config.log_level = level;
@@ -316,6 +349,13 @@ impl AgentConfig {
             return dir.clone();
         }
         self.workspaces_path.join(".tasknexus_agent")
+    }
+
+    pub fn resolved_repo_cache_dir(&self) -> PathBuf {
+        if let Some(cache_dir) = &self.repo_cache_dir {
+            return absolutize_path(cache_dir);
+        }
+        absolutize_path(&self.workspaces_path.join(".tasknexus_repo_cache"))
     }
 
     pub fn modules_root_dir(&self) -> PathBuf {
@@ -561,6 +601,35 @@ mod tests {
         assert_eq!(
             config.modules_root_dir(),
             strip_windows_verbatim_prefix(&dir).join("custom_modules")
+        );
+        assert!(config.repo_cache_enabled);
+        assert_eq!(
+            config.resolved_repo_cache_dir(),
+            absolutize_path(&config.workspaces_path.join(".tasknexus_repo_cache"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_file_resolves_relative_repo_cache_dir_and_toggle() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("tn-config-repo-cache-{}", stamp));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.yaml");
+        std::fs::write(
+            &config_path,
+            "server: ws://127.0.0.1:8001/ws/agent/\nrepo_cache_enabled: false\nrepo_cache_dir: ./shared_cache\n",
+        )
+        .unwrap();
+
+        let config = AgentConfig::from_file(&config_path).unwrap();
+        assert!(!config.repo_cache_enabled);
+        assert_eq!(
+            config.resolved_repo_cache_dir(),
+            strip_windows_verbatim_prefix(&dir).join("shared_cache")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3,6 +3,11 @@
 //! 在本地环境中执行服务器分发的命令。
 
 use crate::client::InlineCode;
+use crate::config::strip_windows_verbatim_prefix;
+use crate::repo_cache::{
+    build_git_environment, inject_token_into_url, remove_dir_all_force, run_git_fetch_with_retry,
+    run_git_network_with_retry, strip_credentials_from_url, RepoCache,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -389,6 +394,66 @@ impl CommandExecutor {
             cmd.args(&shell_args).arg(&actual_cmd);
         }
 
+        self.spawn_and_wait(
+            cmd,
+            working_dir,
+            environment,
+            timeout_secs,
+            on_output,
+            cancel_rx,
+        )
+        .await
+    }
+
+    pub async fn execute_program<F, Fut>(
+        &self,
+        program: &str,
+        arguments: &[String],
+        display_command: &str,
+        working_directory: Option<&Path>,
+        environment: Option<&HashMap<String, String>>,
+        timeout_seconds: Option<u64>,
+        on_output: Option<F>,
+        cancel_receiver: Option<watch::Receiver<bool>>,
+    ) -> ExecutionResult
+    where
+        F: Fn(String, bool) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let timeout_seconds = timeout_seconds.unwrap_or(self.default_timeout);
+
+        info!("Executing command: {}", display_command);
+        if let Some(directory) = working_directory {
+            info!("Working directory: {:?}", directory);
+        }
+
+        let mut command = Command::new(program);
+        command.args(arguments);
+
+        self.spawn_and_wait(
+            command,
+            working_directory,
+            environment,
+            timeout_seconds,
+            on_output,
+            cancel_receiver,
+        )
+        .await
+    }
+
+    async fn spawn_and_wait<F, Fut>(
+        &self,
+        mut cmd: Command,
+        working_dir: Option<&Path>,
+        environment: Option<&HashMap<String, String>>,
+        timeout_secs: u64,
+        on_output: Option<F>,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> ExecutionResult
+    where
+        F: Fn(String, bool) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
         if let Some(dir) = working_dir {
             cmd.current_dir(dir);
         }
@@ -634,22 +699,36 @@ pub struct TaskRunner {
     executor: CommandExecutor,
     base_env: HashMap<String, String>,
     modules_bin: Option<PathBuf>,
+    repo_cache: Option<RepoCache>,
 }
 
 impl TaskRunner {
     pub fn new(workspaces_path: PathBuf, base_env: HashMap<String, String>) -> Self {
         let _ = std::fs::create_dir_all(&workspaces_path);
+        let default_cache_dir = workspaces_path.join(".tasknexus_repo_cache");
 
         Self {
             workspaces_path,
             executor: CommandExecutor::new(3600),
             base_env,
             modules_bin: None,
+            repo_cache: Some(RepoCache::new(default_cache_dir)),
         }
     }
 
     pub fn with_modules_bin(mut self, modules_bin: PathBuf) -> Self {
         self.modules_bin = Some(modules_bin);
+        self
+    }
+
+    pub fn with_repo_cache(mut self, enabled: bool, cache_directory: Option<PathBuf>) -> Self {
+        if enabled {
+            let target_dir = cache_directory
+                .unwrap_or_else(|| self.workspaces_path.join(".tasknexus_repo_cache"));
+            self.repo_cache = Some(RepoCache::new(target_dir));
+        } else {
+            self.repo_cache = None;
+        }
         self
     }
 
@@ -661,6 +740,7 @@ impl TaskRunner {
         client_repo_ref: &str,
         client_repo_token: Option<&str>,
         on_output: Option<F>,
+        cancel_receiver: Option<watch::Receiver<bool>>,
         continue_on_update_failure: bool,
         log_context: &str,
     ) -> Option<ExecutionResult>
@@ -670,7 +750,12 @@ impl TaskRunner {
     {
         let repo_path = workspace_dir.join(repo_name);
 
-        if !repo_path.exists() {
+        if !repo_path.join(".git").exists() {
+            if repo_path.exists() {
+                if let Err(error) = remove_dir_all_force(&repo_path) {
+                    warn!("清理不完整仓库目录失败 {:?}: {}", repo_path, error);
+                }
+            }
             info!("{} (clone): {} -> {:?}", log_context, repo_url, repo_path);
             let clone_result = self
                 .clone_repo(
@@ -679,6 +764,7 @@ impl TaskRunner {
                     client_repo_ref,
                     client_repo_token,
                     on_output,
+                    cancel_receiver,
                 )
                 .await;
             if clone_result.exit_code != 0 {
@@ -695,6 +781,7 @@ impl TaskRunner {
                 client_repo_ref,
                 client_repo_token,
                 on_output,
+                cancel_receiver,
             )
             .await;
 
@@ -719,7 +806,7 @@ impl TaskRunner {
             && !result.timed_out
             && !result.cancelled
         {
-            if let Err(e) = std::fs::remove_dir_all(workspace_dir) {
+            if let Err(e) = remove_dir_all_force(workspace_dir) {
                 warn!(
                     "Failed to cleanup workspace directory {:?}: {}",
                     workspace_dir, e
@@ -786,10 +873,10 @@ impl TaskRunner {
 
         // 统一使用绝对路径，避免 code 模式下脚本路径与 cwd 的相对路径叠加导致找不到文件
         if let Ok(canonical_workspace) = std::fs::canonicalize(&workspace_dir) {
-            workspace_dir = canonical_workspace;
+            workspace_dir = strip_windows_verbatim_prefix(&canonical_workspace);
         } else if workspace_dir.is_relative() {
             if let Ok(cwd) = std::env::current_dir() {
-                workspace_dir = cwd.join(workspace_dir);
+                workspace_dir = strip_windows_verbatim_prefix(&cwd).join(workspace_dir);
             }
         }
 
@@ -816,6 +903,7 @@ impl TaskRunner {
                         client_repo_ref,
                         client_repo_token,
                         on_output.clone(),
+                        cancel_rx.clone(),
                         false,
                         "Preparing repository before execution",
                     )
@@ -839,6 +927,7 @@ impl TaskRunner {
                                 client_repo_ref,
                                 client_repo_token,
                                 on_output.clone(),
+                                cancel_rx.clone(),
                                 true,
                                 "Preparing repository for empty command",
                             )
@@ -1122,24 +1211,6 @@ impl TaskRunner {
         None
     }
 
-    /// Inject token into an HTTPS URL for authenticated git operations
-    fn inject_token_into_url(repo_url: &str, token: Option<&str>) -> String {
-        match token {
-            Some(t) if !t.is_empty() => {
-                if let Some(rest) = repo_url.strip_prefix("https://") {
-                    format!("https://oauth2:{}@{}", t, rest)
-                } else if let Some(rest) = repo_url.strip_prefix("http://") {
-                    format!("http://oauth2:{}@{}", t, rest)
-                } else {
-                    // For non-HTTP URLs (e.g. SSH), return as-is
-                    repo_url.to_string()
-                }
-            }
-            _ => repo_url.to_string(),
-        }
-    }
-
-    /// Clone a git repository
     async fn clone_repo<F, Fut>(
         &self,
         repo_url: &str,
@@ -1147,41 +1218,71 @@ impl TaskRunner {
         ref_name: &str,
         token: Option<&str>,
         on_output: Option<F>,
+        cancel_receiver: Option<watch::Receiver<bool>>,
     ) -> ExecutionResult
     where
         F: Fn(String, bool) -> Fut + Send + Clone + 'static,
         Fut: std::future::Future<Output = ()> + Send,
     {
+        if let Some(cache) = &self.repo_cache {
+            return cache
+                .clone_into_workspace(
+                    &self.executor,
+                    &self.base_env,
+                    repo_url,
+                    target_path,
+                    ref_name,
+                    token,
+                    on_output,
+                    cancel_receiver,
+                )
+                .await;
+        }
+
         let repo_name = target_path
             .file_name()
-            .and_then(|n| n.to_str())
+            .and_then(|name| name.to_str())
             .unwrap_or("repo");
-
-        let auth_url = Self::inject_token_into_url(repo_url, token);
-
-        let clone_cmd = format!(
+        let auth_url = inject_token_into_url(repo_url, token);
+        let clean_url = strip_credentials_from_url(repo_url);
+        let environment = build_git_environment(&self.base_env);
+        let arguments = vec![
+            "clone".to_string(),
+            "--progress".to_string(),
+            "--depth".to_string(),
+            "1".to_string(),
+            "--branch".to_string(),
+            ref_name.to_string(),
+            auth_url,
+            repo_name.to_string(),
+        ];
+        let display_command = format!(
             "git clone --progress --depth 1 --branch {} {} {}",
-            ref_name, auth_url, repo_name
+            ref_name, clean_url, repo_name
         );
 
-        info!("Cloning: {} (in {:?})", repo_url, target_path.parent());
+        info!("Cloning: {} (in {:?})", clean_url, target_path.parent());
 
-        let mut env = self.base_env.clone();
-        env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+        let result = run_git_network_with_retry(
+            &self.executor,
+            &environment,
+            target_path.parent(),
+            &arguments,
+            &display_command,
+            token,
+            300,
+            on_output,
+            cancel_receiver,
+        )
+        .await;
 
-        self.executor
-            .execute(
-                &clone_cmd,
-                target_path.parent(),
-                Some(&env),
-                Some(300), // 5 minutes for clone
-                on_output,
-                None,
-            )
-            .await
+        if result.exit_code != 0 {
+            let _ = remove_dir_all_force(target_path);
+        }
+
+        result
     }
 
-    /// Update a git repository
     async fn update_repo<F, Fut>(
         &self,
         repo_url: &str,
@@ -1189,30 +1290,48 @@ impl TaskRunner {
         ref_name: &str,
         token: Option<&str>,
         on_output: Option<F>,
+        cancel_receiver: Option<watch::Receiver<bool>>,
     ) -> ExecutionResult
     where
         F: Fn(String, bool) -> Fut + Send + Clone + 'static,
         Fut: std::future::Future<Output = ()> + Send,
     {
-        // Use the same token injection as clone for authentication
-        let auth_url = Self::inject_token_into_url(repo_url, token);
+        let auth_url = inject_token_into_url(repo_url, token);
+        let clean_url = strip_credentials_from_url(repo_url);
+        let environment = build_git_environment(&self.base_env);
 
-        let update_cmd = format!(
-            "git fetch {} {} && git reset --hard FETCH_HEAD",
-            auth_url, ref_name
-        );
+        let fetch_result = run_git_fetch_with_retry(
+            &self.executor,
+            &environment,
+            repo_path,
+            &auth_url,
+            &clean_url,
+            ref_name,
+            token,
+            on_output.clone(),
+            cancel_receiver.clone(),
+        )
+        .await;
 
-        let mut env = self.base_env.clone();
-        env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+        if fetch_result.exit_code != 0 {
+            return fetch_result;
+        }
 
+        let reset_arguments = vec![
+            "reset".to_string(),
+            "--hard".to_string(),
+            "FETCH_HEAD".to_string(),
+        ];
         self.executor
-            .execute(
-                &update_cmd,
+            .execute_program(
+                "git",
+                &reset_arguments,
+                "git reset --hard FETCH_HEAD",
                 Some(repo_path),
-                Some(&env),
-                Some(120), // 2 minutes for update
+                Some(&environment),
+                Some(120),
                 on_output,
-                None,
+                cancel_receiver,
             )
             .await
     }
@@ -1382,5 +1501,141 @@ mod tests {
         if cfg!(windows) {
             assert!(!env.contains_key("Path"));
         }
+    }
+
+    #[tokio::test]
+    async fn task_runner_prepares_and_cleans_sandboxes_with_shared_bare_cache() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("tasknexus_runner_cache_{}", unique));
+        let remote_bare = root.join("demo-repo.git");
+        let seed_dir = root.join("seed");
+        let workspaces_dir = root.join("workspaces");
+        fs::create_dir_all(&remote_bare).unwrap();
+        fs::create_dir_all(&seed_dir).unwrap();
+        fs::create_dir_all(&workspaces_dir).unwrap();
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        run_git(&remote_bare, &["init", "--bare"]);
+        run_git(&seed_dir, &["init", "-b", "main"]);
+        run_git(&seed_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&seed_dir, &["config", "user.name", "Tester"]);
+        fs::write(seed_dir.join("marker.txt"), "rev-1").unwrap();
+        run_git(&seed_dir, &["add", "."]);
+        run_git(&seed_dir, &["commit", "-m", "initial"]);
+        run_git(
+            &seed_dir,
+            &["remote", "add", "origin", remote_bare.to_str().unwrap()],
+        );
+        run_git(&seed_dir, &["push", "origin", "main"]);
+
+        let runner = TaskRunner::new(workspaces_dir.clone(), HashMap::new());
+        let remote_url = url::Url::from_file_path(&remote_bare)
+            .unwrap()
+            .to_string();
+
+        let first = runner
+            .run_task(
+                101,
+                "command",
+                "",
+                None,
+                "sandbox_a",
+                Some(remote_url.as_str()),
+                "main",
+                None,
+                true,
+                false,
+                60,
+                None::<fn(String, bool) -> std::future::Ready<()>>,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(first.exit_code, 0, "stderr={}", first.stderr);
+        assert_eq!(
+            fs::read_to_string(
+                workspaces_dir
+                    .join("sandbox_a")
+                    .join("demo_repo")
+                    .join("marker.txt")
+            )
+            .unwrap(),
+            "rev-1"
+        );
+
+        let cleanup = runner
+            .run_task(
+                102,
+                "command",
+                "",
+                None,
+                "sandbox_a",
+                None,
+                "main",
+                None,
+                false,
+                true,
+                60,
+                None::<fn(String, bool) -> std::future::Ready<()>>,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(cleanup.exit_code, 0, "stderr={}", cleanup.stderr);
+        assert!(!workspaces_dir.join("sandbox_a").exists());
+        assert!(workspaces_dir.join(".tasknexus_repo_cache").exists());
+
+        fs::write(seed_dir.join("marker.txt"), "rev-2").unwrap();
+        run_git(&seed_dir, &["add", "."]);
+        run_git(&seed_dir, &["commit", "-m", "update"]);
+        run_git(&seed_dir, &["push", "origin", "main"]);
+
+        let second = runner
+            .run_task(
+                103,
+                "command",
+                "",
+                None,
+                "sandbox_b",
+                Some(remote_url.as_str()),
+                "main",
+                None,
+                true,
+                false,
+                60,
+                None::<fn(String, bool) -> std::future::Ready<()>>,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(second.exit_code, 0, "stderr={}", second.stderr);
+        assert_eq!(
+            fs::read_to_string(
+                workspaces_dir
+                    .join("sandbox_b")
+                    .join("demo_repo")
+                    .join("marker.txt")
+            )
+            .unwrap(),
+            "rev-2"
+        );
+
+        let _ = crate::repo_cache::remove_dir_all_force(&root);
     }
 }

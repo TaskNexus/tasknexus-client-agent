@@ -2,6 +2,7 @@ server: wss://tasknexus.example.com/ws/agent/
 enrollment_token: ""
 state_dir: ./state
 workspaces_path: ./workspaces
+repo_cache_enabled: true
 log_level: INFO
 heartbeat_interval: 30
 reconnect_interval: 5

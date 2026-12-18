@@ -625,7 +625,11 @@ impl Agent {
     ) -> Self {
         let modules = ModuleManager::new(config.clone(), identity.clone());
         let task_runner = TaskRunner::new(config.workspaces_path.clone(), config.proxy_env())
-            .with_modules_bin(modules.modules_bin());
+            .with_modules_bin(modules.modules_bin())
+            .with_repo_cache(
+                config.repo_cache_enabled,
+                Some(config.resolved_repo_cache_dir()),
+            );
         let client = AgentClient::new(config.clone(), identity.clone());
 
         Self {
