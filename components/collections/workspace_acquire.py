@@ -69,6 +69,7 @@ class WorkspaceAcquireService(Service):
         workspace_mode="",
         workspace_label="",
         workspace_agent_name="",
+        workspace_repo_ref="",
     ):
         data.set_outputs("__workspace_id", workspace_id)
         data.set_outputs("__workspace_name", workspace_name)
@@ -76,6 +77,7 @@ class WorkspaceAcquireService(Service):
         data.set_outputs("workspace_mode", workspace_mode)
         data.set_outputs("workspace_label", workspace_label)
         data.set_outputs("workspace_agent_name", workspace_agent_name)
+        data.set_outputs("workspace_repo_ref", workspace_repo_ref)
 
     def _try_acquire_workspace(self, workspace_label, pipeline_id="", workspace_agent_name=""):
         from client_agents.models import AgentWorkspace
@@ -271,6 +273,7 @@ class WorkspaceAcquireService(Service):
         workspace_mode="",
         workspace_label="",
         workspace_agent_name="",
+        workspace_repo_ref="",
         borrowed_from="",
     ):
         self._set_system_outputs(
@@ -281,6 +284,7 @@ class WorkspaceAcquireService(Service):
             workspace_mode=workspace_mode,
             workspace_label=workspace_label,
             workspace_agent_name=workspace_agent_name,
+            workspace_repo_ref=workspace_repo_ref,
         )
         self._record_scope(
             phase="ready",
@@ -291,6 +295,7 @@ class WorkspaceAcquireService(Service):
             workspace_id=workspace_id or None,
             workspace_name=workspace_name,
             agent_name=agent_name,
+            client_repo_ref=data.get_one_of_outputs("_client_repo_ref", ""),
             borrowed_from=borrowed_from,
         )
         data.set_outputs("_phase", "ready")
@@ -302,6 +307,7 @@ class WorkspaceAcquireService(Service):
         workspace_mode = str(data.get_one_of_inputs("workspace_mode", WORKSPACE_MODE_NONE) or WORKSPACE_MODE_NONE).strip().upper()
         workspace_label = str(data.get_one_of_inputs("workspace_label", "") or "").strip()
         workspace_agent_name = str(data.get_one_of_inputs("workspace_agent_name", "") or "").strip()
+        workspace_repo_ref = str(data.get_one_of_inputs("workspace_repo_ref", "") or "").strip()
         inherited_workspace_id = data.get_one_of_inputs("__workspace_id", "")
         inherited_workspace_name = str(data.get_one_of_inputs("__workspace_name", "") or "").strip()
         inherited_agent_name = str(data.get_one_of_inputs("__agent_name", "") or "").strip()
@@ -309,7 +315,8 @@ class WorkspaceAcquireService(Service):
         pipeline_id = parent_data.get_one_of_inputs("pipeline_id", "")
         project_id = parent_data.get_one_of_inputs("project_id", "")
 
-        client_repo_url, client_repo_ref, _ = self._get_project_repo_config(project_id)
+        client_repo_url, project_repo_ref, _ = self._get_project_repo_config(project_id)
+        client_repo_ref = workspace_repo_ref or project_repo_ref
         data.set_outputs("_pipeline_id", pipeline_id)
         data.set_outputs("_project_id", project_id)
         data.set_outputs("_timeout", timeout)
@@ -325,6 +332,7 @@ class WorkspaceAcquireService(Service):
             workspace_mode=workspace_mode,
             workspace_label=workspace_label,
             workspace_agent_name=workspace_agent_name,
+            workspace_repo_ref=workspace_repo_ref,
         )
 
         if workspace_strategy == WORKSPACE_STRATEGY_REUSE_PARENT:
@@ -341,6 +349,7 @@ class WorkspaceAcquireService(Service):
                 workspace_mode=workspace_mode,
                 workspace_label=workspace_label,
                 workspace_agent_name=workspace_agent_name,
+                workspace_repo_ref=workspace_repo_ref,
             )
             self._record_scope(
                 phase="reused_parent",
@@ -351,6 +360,7 @@ class WorkspaceAcquireService(Service):
                 workspace_id=inherited_workspace_id or None,
                 workspace_name=inherited_workspace_name,
                 agent_name=inherited_agent_name,
+                client_repo_ref=client_repo_ref,
                 borrowed_from=pipeline_id,
             )
             data.set_outputs("_phase", "reused_parent")
@@ -366,6 +376,7 @@ class WorkspaceAcquireService(Service):
                 workspace_mode=workspace_mode,
                 workspace_label="",
                 workspace_agent_name="",
+                workspace_repo_ref="",
             )
             self._record_scope(
                 phase="ready",
@@ -376,6 +387,7 @@ class WorkspaceAcquireService(Service):
                 workspace_id=None,
                 workspace_name="",
                 agent_name="",
+                client_repo_ref="",
                 borrowed_from="",
             )
             data.set_outputs("_phase", "ready")
@@ -392,6 +404,7 @@ class WorkspaceAcquireService(Service):
                 workspace_id=None,
                 workspace_name="",
                 agent_name="",
+                client_repo_ref=client_repo_ref,
                 borrowed_from="",
             )
             data.set_outputs("_phase", "acquiring_workspace")
@@ -418,6 +431,7 @@ class WorkspaceAcquireService(Service):
                     workspace_mode=workspace_mode,
                     workspace_label=workspace_label,
                     workspace_agent_name=workspace_agent_name,
+                    workspace_repo_ref=workspace_repo_ref,
                 )
                 self._record_scope(
                     phase="preparing_repo",
@@ -428,6 +442,7 @@ class WorkspaceAcquireService(Service):
                     workspace_id=workspace.id,
                     workspace_name=workspace.name,
                     agent_name=workspace.agent.name,
+                    client_repo_ref=client_repo_ref,
                     borrowed_from="",
                 )
                 data.set_outputs("_phase", "preparing_repo")
@@ -443,6 +458,7 @@ class WorkspaceAcquireService(Service):
                 workspace_mode=workspace_mode,
                 workspace_label=workspace_label,
                 workspace_agent_name=workspace_agent_name,
+                workspace_repo_ref=workspace_repo_ref,
             )
 
         if workspace_mode == WORKSPACE_MODE_SANDBOX:
@@ -455,6 +471,7 @@ class WorkspaceAcquireService(Service):
                 workspace_id=None,
                 workspace_name="",
                 agent_name="",
+                client_repo_ref=client_repo_ref,
                 borrowed_from="",
             )
             data.set_outputs("_phase", "selecting_agent")
@@ -495,6 +512,7 @@ class WorkspaceAcquireService(Service):
                 workspace_mode=workspace_mode,
                 workspace_label=workspace_label,
                 workspace_agent_name=workspace_agent_name,
+                workspace_repo_ref=workspace_repo_ref,
             )
             self._record_scope(
                 phase="preparing_repo",
@@ -505,6 +523,7 @@ class WorkspaceAcquireService(Service):
                 workspace_id=None,
                 workspace_name=workspace_name,
                 agent_name=agent.name,
+                client_repo_ref=client_repo_ref,
                 borrowed_from="",
             )
             data.set_outputs("_phase", "preparing_repo")
@@ -520,6 +539,7 @@ class WorkspaceAcquireService(Service):
         workspace_mode = str(data.get_one_of_outputs("workspace_mode", "") or "").strip().upper()
         workspace_label = str(data.get_one_of_outputs("workspace_label", "") or "").strip()
         workspace_agent_name = str(data.get_one_of_outputs("workspace_agent_name", "") or "").strip()
+        workspace_repo_ref = str(data.get_one_of_outputs("workspace_repo_ref", "") or "").strip()
 
         if phase in {"ready", "reused_parent"}:
             self.finish_schedule()
@@ -547,6 +567,7 @@ class WorkspaceAcquireService(Service):
                 return True
 
             client_repo_url = data.get_one_of_outputs("_client_repo_url", "")
+            client_repo_ref = data.get_one_of_outputs("_client_repo_ref", "")
             if client_repo_url:
                 self._set_system_outputs(
                     data,
@@ -556,6 +577,7 @@ class WorkspaceAcquireService(Service):
                     workspace_mode=workspace_mode,
                     workspace_label=workspace_label,
                     workspace_agent_name=workspace_agent_name,
+                    workspace_repo_ref=workspace_repo_ref,
                 )
                 self._record_scope(
                     phase="preparing_repo",
@@ -566,6 +588,7 @@ class WorkspaceAcquireService(Service):
                     workspace_id=workspace.id,
                     workspace_name=workspace.name,
                     agent_name=workspace.agent.name,
+                    client_repo_ref=client_repo_ref,
                     borrowed_from="",
                 )
                 data.set_outputs("_phase", "preparing_repo")
@@ -581,6 +604,7 @@ class WorkspaceAcquireService(Service):
                 workspace_mode=workspace_mode,
                 workspace_label=workspace_label,
                 workspace_agent_name=workspace_agent_name,
+                workspace_repo_ref=workspace_repo_ref,
             )
 
         if phase == "preparing_repo":
@@ -608,6 +632,7 @@ class WorkspaceAcquireService(Service):
                     workspace_mode=workspace_mode,
                     workspace_label=workspace_label,
                     workspace_agent_name=workspace_agent_name,
+                    workspace_repo_ref=workspace_repo_ref,
                 )
 
             if task.status in {"FAILED", "TIMEOUT", "CANCELLED"}:
@@ -626,6 +651,7 @@ class WorkspaceAcquireService(Service):
             self.InputItem(name="Workspace Mode", key="workspace_mode", type="string", required=False),
             self.InputItem(name="Workspace Label", key="workspace_label", type="string", required=False),
             self.InputItem(name="Workspace Agent Name", key="workspace_agent_name", type="string", required=False),
+            self.InputItem(name="Workspace Repo Ref", key="workspace_repo_ref", type="string", required=False),
             self.InputItem(name="Inherited Workspace ID", key="__workspace_id", type="string", required=False),
             self.InputItem(name="Inherited Workspace Name", key="__workspace_name", type="string", required=False),
             self.InputItem(name="Inherited Agent Name", key="__agent_name", type="string", required=False),
@@ -640,6 +666,7 @@ class WorkspaceAcquireService(Service):
             self.OutputItem(name="Workspace Mode", key="workspace_mode", type="string"),
             self.OutputItem(name="Workspace Label", key="workspace_label", type="string"),
             self.OutputItem(name="Workspace Agent Name", key="workspace_agent_name", type="string"),
+            self.OutputItem(name="Workspace Repo Ref", key="workspace_repo_ref", type="string"),
         ]
 
 

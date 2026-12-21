@@ -264,6 +264,7 @@ class ClientAgentService(Service):
         pipeline_id = parent_data.get_one_of_inputs('pipeline_id', '')
         project_id = parent_data.get_one_of_inputs('project_id', '')
         workspace_mode = str(data.get_one_of_inputs('workspace_mode', WORKSPACE_MODE_NONE) or WORKSPACE_MODE_NONE).strip().upper()
+        workspace_repo_ref = str(data.get_one_of_inputs('workspace_repo_ref', '') or '').strip()
         workspace_id = data.get_one_of_inputs('__workspace_id')
         workspace_name = str(data.get_one_of_inputs('__workspace_name', '') or '').strip()
         agent_name = str(data.get_one_of_inputs('__agent_name', '') or '').strip()
@@ -282,7 +283,7 @@ class ClientAgentService(Service):
             return False
 
         client_repo_url = ''
-        client_repo_ref = 'main'
+        client_repo_ref = workspace_repo_ref or 'main'
         project_environment = {}
         if project_id:
             try:
@@ -290,7 +291,7 @@ class ClientAgentService(Service):
 
                 project = Project.objects.get(id=project_id)
                 extra_config = project.extra_config or {}
-                repo_config = get_project_client_repo_config(project)
+                repo_config = get_project_client_repo_config(project, repo_ref_override=workspace_repo_ref)
                 client_repo_url = repo_config['repo_url']
                 client_repo_ref = repo_config['repo_ref']
                 project_environment = self._collect_project_global_environment(extra_config)
@@ -432,6 +433,8 @@ class ClientAgentService(Service):
                 agent=agent,
                 workspace=workspace,
                 pipeline_id=pipeline_id,
+                client_repo_url=client_repo_url,
+                client_repo_ref=client_repo_ref,
                 command=display_command,
                 timeout=timeout,
                 status='PENDING',
