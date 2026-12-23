@@ -5,8 +5,8 @@
 use crate::client::InlineCode;
 use crate::config::strip_windows_verbatim_prefix;
 use crate::repo_cache::{
-    build_git_environment, inject_token_into_url, remove_dir_all_force, run_git_fetch_with_retry,
-    run_git_network_with_retry, strip_credentials_from_url, RepoCache,
+    build_git_environment_for_repo, inject_token_into_url, remove_dir_all_force,
+    run_git_fetch_with_retry, run_git_network_with_retry, strip_credentials_from_url, RepoCache,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1245,7 +1245,7 @@ impl TaskRunner {
             .unwrap_or("repo");
         let auth_url = inject_token_into_url(repo_url, token);
         let clean_url = strip_credentials_from_url(repo_url);
-        let environment = build_git_environment(&self.base_env);
+        let environment = build_git_environment_for_repo(&self.base_env, repo_url, token);
         let arguments = vec![
             "clone".to_string(),
             "--progress".to_string(),
@@ -1298,7 +1298,7 @@ impl TaskRunner {
     {
         let auth_url = inject_token_into_url(repo_url, token);
         let clean_url = strip_credentials_from_url(repo_url);
-        let environment = build_git_environment(&self.base_env);
+        let environment = build_git_environment_for_repo(&self.base_env, repo_url, token);
 
         let fetch_result = run_git_fetch_with_retry(
             &self.executor,

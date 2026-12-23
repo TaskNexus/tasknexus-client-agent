@@ -180,7 +180,7 @@ impl RepoCache {
             )));
         }
 
-        let environment = build_git_environment(base_environment);
+        let environment = build_git_environment_for_repo(base_environment, repo_url, token);
         let auth_url = inject_token_into_url(repo_url, token);
         let clean_url = strip_credentials_from_url(repo_url);
         let ref_hash = short_sha256(ref_name);
@@ -614,6 +614,19 @@ where
     Fut: std::future::Future<Output = ()> + Send,
 {
     let mut last_result = error_result("Git 命令未执行".to_string());
+    let should_isolate_credentials = token.is_some_and(|value| !value.is_empty())
+        || arguments
+            .iter()
+            .any(|argument| has_embedded_credentials(argument));
+    let effective_arguments: Vec<String> = if should_isolate_credentials {
+        let mut isolated = Vec::with_capacity(arguments.len() + 2);
+        isolated.push("-c".to_string());
+        isolated.push("credential.helper=".to_string());
+        isolated.extend(arguments.iter().cloned());
+        isolated
+    } else {
+        arguments.to_vec()
+    };
 
     for attempt in 1..=MAX_GIT_NETWORK_ATTEMPTS {
         if is_cancelled(&cancel_receiver) {
@@ -630,7 +643,7 @@ where
         let mut result = executor
             .execute_program(
                 "git",
-                arguments,
+                &effective_arguments,
                 display_command,
                 working_directory,
                 Some(environment),
@@ -707,6 +720,37 @@ fn is_cancelled(cancel_receiver: &Option<watch::Receiver<bool>>) -> bool {
 pub fn build_git_environment(base_environment: &HashMap<String, String>) -> HashMap<String, String> {
     let mut environment = base_environment.clone();
     environment.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    environment
+}
+
+fn has_embedded_credentials(repo_url: &str) -> bool {
+    let trimmed = repo_url.trim();
+    if let Ok(parsed) = Url::parse(trimmed) {
+        return !parsed.username().is_empty() || parsed.password().is_some();
+    }
+    false
+}
+
+pub fn build_git_environment_for_repo(
+    base_environment: &HashMap<String, String>,
+    repo_url: &str,
+    token: Option<&str>,
+) -> HashMap<String, String> {
+    let mut environment = build_git_environment(base_environment);
+    let has_token = token.is_some_and(|value| !value.is_empty());
+    if has_token || has_embedded_credentials(repo_url) {
+        let count = environment
+            .get("GIT_CONFIG_COUNT")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        environment.insert(
+            format!("GIT_CONFIG_KEY_{}", count),
+            "credential.helper".to_string(),
+        );
+        environment.insert(format!("GIT_CONFIG_VALUE_{}", count), String::new());
+        environment.insert("GIT_CONFIG_COUNT".to_string(), (count + 1).to_string());
+        environment.insert("GCM_INTERACTIVE".to_string(), "never".to_string());
+    }
     environment
 }
 
@@ -955,8 +999,9 @@ fn error_result(message: String) -> ExecutionResult {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_retryable_git_failure, normalize_repo_url, redact_git_secrets, remove_dir_all_force,
-        repo_cache_key, strip_credentials_from_url, RepoCache,
+        build_git_environment_for_repo, is_retryable_git_failure, normalize_repo_url,
+        redact_git_secrets, remove_dir_all_force, repo_cache_key, strip_credentials_from_url,
+        RepoCache,
     };
     use crate::executor::CommandExecutor;
     use std::collections::HashMap;
@@ -1246,5 +1291,117 @@ mod tests {
         );
 
         let _ = remove_dir_all_force(&root);
+    }
+
+    #[test]
+    fn build_git_environment_for_repo_isolates_credential_helper_only_when_credentials_present() {
+        let base_environment = HashMap::new();
+
+        let plain_environment = build_git_environment_for_repo(
+            &base_environment,
+            "http://git.gem.io/fir/demo.git",
+            None,
+        );
+        assert_eq!(
+            plain_environment.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+            Some("0")
+        );
+        assert!(!plain_environment.contains_key("GIT_CONFIG_COUNT"));
+        assert!(!plain_environment.contains_key("GCM_INTERACTIVE"));
+
+        let token_environment = build_git_environment_for_repo(
+            &base_environment,
+            "http://git.gem.io/fir/demo.git",
+            Some("token-value"),
+        );
+        assert_eq!(
+            token_environment.get("GIT_CONFIG_COUNT").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            token_environment.get("GIT_CONFIG_KEY_0").map(String::as_str),
+            Some("credential.helper")
+        );
+        assert_eq!(
+            token_environment.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            token_environment.get("GCM_INTERACTIVE").map(String::as_str),
+            Some("never")
+        );
+
+        let embedded_environment = build_git_environment_for_repo(
+            &base_environment,
+            "http://oauth2:inline-secret@git.gem.io/fir/demo.git",
+            None,
+        );
+        assert_eq!(
+            embedded_environment.get("GIT_CONFIG_COUNT").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            embedded_environment.get("GIT_CONFIG_KEY_0").map(String::as_str),
+            Some("credential.helper")
+        );
+        assert_eq!(
+            embedded_environment.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+            Some("")
+        );
+
+        let mut existing_config = HashMap::new();
+        existing_config.insert("GIT_CONFIG_COUNT".to_string(), "1".to_string());
+        existing_config.insert("GIT_CONFIG_KEY_0".to_string(), "http.sslVerify".to_string());
+        existing_config.insert("GIT_CONFIG_VALUE_0".to_string(), "false".to_string());
+        let appended_environment = build_git_environment_for_repo(
+            &existing_config,
+            "https://git.gem.io/fir/demo.git",
+            Some("token-value"),
+        );
+        assert_eq!(
+            appended_environment.get("GIT_CONFIG_COUNT").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            appended_environment.get("GIT_CONFIG_KEY_0").map(String::as_str),
+            Some("http.sslVerify")
+        );
+        assert_eq!(
+            appended_environment.get("GIT_CONFIG_KEY_1").map(String::as_str),
+            Some("credential.helper")
+        );
+        assert_eq!(
+            appended_environment.get("GIT_CONFIG_VALUE_1").map(String::as_str),
+            Some("")
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_git_environment_resets_credential_helper_in_subprocess() {
+        let executor = CommandExecutor::new(30);
+        let environment = build_git_environment_for_repo(
+            &HashMap::new(),
+            "http://git.gem.io/fir/demo.git",
+            Some("token-value"),
+        );
+        let arguments = vec![
+            "config".to_string(),
+            "--get-all".to_string(),
+            "credential.helper".to_string(),
+        ];
+        let result = executor
+            .execute_program(
+                "git",
+                &arguments,
+                "git config --get-all credential.helper",
+                None,
+                Some(&environment),
+                Some(15),
+                None::<fn(String, bool) -> std::future::Ready<()>>,
+                None,
+            )
+            .await;
+        assert_eq!(result.exit_code, 0, "stderr={}", result.stderr);
+        assert_eq!(result.stdout.lines().last(), Some(""));
     }
 }
