@@ -1346,8 +1346,8 @@ fn build_task_environment(
     inherited_path: Option<&str>,
 ) -> HashMap<String, String> {
     let mut task_env = base_env.clone();
-    task_env.insert("TASKNEXUS_TASK_ID".to_string(), task_id.to_string());
-    task_env.insert("TASKNEXUS_WORKSPACE".to_string(), workspace_name.to_string());
+    task_env.insert("TASKNEXUS_AGENT_TASK_ID".to_string(), task_id.to_string());
+    task_env.insert("TASKNEXUS_WORKSPACE_NAME".to_string(), workspace_name.to_string());
     if let Some(bin_dir) = modules_bin {
         task_env.insert(
             "TASKNEXUS_MODULES_BIN".to_string(),
@@ -1491,6 +1491,14 @@ mod tests {
             Some(r"C:\Windows\System32"),
         );
 
+        assert_eq!(
+            env.get("TASKNEXUS_AGENT_TASK_ID").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            env.get("TASKNEXUS_WORKSPACE_NAME").map(String::as_str),
+            Some("ws-demo")
+        );
         assert_eq!(
             env.get("TASKNEXUS_MODULES_BIN").map(String::as_str),
             Some(r"D:\tasknexus-agent\modules\bin")

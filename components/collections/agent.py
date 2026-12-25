@@ -7,29 +7,38 @@ from pipeline.core.flow.io import StringItemSchema, ObjectItemSchema
 from components.schemas import ExtendedArraySchema, ExtendedStringSchema, ExtendedObjectSchema
 from client_agents.dispatch_security import seal_dispatch_payload
 from client_agents.dispatch_stream import publish_dispatch_event
+from params.naming import (
+    AGENT_ENV_AGENT_NAME,
+    AGENT_ENV_PIPELINE_ID,
+    AGENT_ENV_PROJECT_ID,
+    AGENT_ENV_TASK_ID,
+    AGENT_ENV_WEBHOOK_PAYLOAD,
+    TN_AGENT_NAME,
+    TN_PIPELINE_ID,
+    TN_PLUGIN_OUTPUT_BINDINGS,
+    TN_PROJECT_ID,
+    TN_TASK_ID,
+    TN_WEBHOOK_PAYLOAD,
+    TN_WORKSPACE_ID,
+    TN_WORKSPACE_MODE,
+    TN_WORKSPACE_NAME,
+    TN_WORKSPACE_REPO_REF,
+    is_reserved_param_key,
+)
 from workflows.workspace import (
     WORKSPACE_MODE_NONE,
     WORKSPACE_MODE_SANDBOX,
     WORKSPACE_MODE_WORKSPACE,
-    SYSTEM_WORKSPACE_INPUT_KEYS,
 )
 
 logger = logging.getLogger('django')
 
-MAX_WAIT_FOR_AGENT = 600  # 10 minutes
+MAX_WAIT_FOR_AGENT = 600
 HEARTBEAT_TIMEOUT_SECONDS = 120
 HEARTBEAT_TIMEOUT_RETRY = 3
 EXECUTION_MODE_COMMAND = 'command'
 EXECUTION_MODE_CODE = 'code'
 ALLOWED_CODE_LANGUAGES = {'shell', 'python'}
-ROOT_SYSTEM_INPUT_KEYS = {
-    'project_id',
-    'pipeline_id',
-    'task_created_by',
-    'task_create_username',
-    'task_started_at',
-    *SYSTEM_WORKSPACE_INPUT_KEYS,
-}
 
 class ClientAgentService(Service):
     __need_schedule__ = True
@@ -103,9 +112,7 @@ class ClientAgentService(Service):
             normalized_key = str(key or '').strip()
             if not normalized_key:
                 continue
-            if normalized_key in ROOT_SYSTEM_INPUT_KEYS:
-                continue
-            if normalized_key.startswith('tn_') or normalized_key.startswith('__'):
+            if is_reserved_param_key(normalized_key):
                 continue
             declared_environment[normalized_key] = value
 
@@ -259,16 +266,17 @@ class ClientAgentService(Service):
         code = self._normalize_code_input(data.get_one_of_inputs('code', {}))
         timeout = data.get_one_of_inputs('timeout', 3600)
         parameters = data.get_one_of_inputs('parameters', [])
-        output_bindings = data.get_one_of_inputs('__plugin_output_bindings', [])
+        output_bindings = data.get_one_of_inputs(TN_PLUGIN_OUTPUT_BINDINGS, [])
         declared_environment = self._collect_declared_environment(parent_data)
-        pipeline_id = parent_data.get_one_of_inputs('pipeline_id', '')
-        project_id = parent_data.get_one_of_inputs('project_id', '')
-        workspace_mode = str(data.get_one_of_inputs('workspace_mode', WORKSPACE_MODE_NONE) or WORKSPACE_MODE_NONE).strip().upper()
-        workspace_repo_ref = str(data.get_one_of_inputs('workspace_repo_ref', '') or '').strip()
-        workspace_id = data.get_one_of_inputs('__workspace_id')
-        workspace_name = str(data.get_one_of_inputs('__workspace_name', '') or '').strip()
-        agent_name = str(data.get_one_of_inputs('__agent_name', '') or '').strip()
-        webhook_data = parent_data.get_one_of_inputs('webhook_payload', {})
+        pipeline_id = parent_data.get_one_of_inputs(TN_PIPELINE_ID, '')
+        project_id = parent_data.get_one_of_inputs(TN_PROJECT_ID, '')
+        task_instance_id = parent_data.get_one_of_inputs(TN_TASK_ID, '')
+        workspace_mode = str(data.get_one_of_inputs(TN_WORKSPACE_MODE, WORKSPACE_MODE_NONE) or WORKSPACE_MODE_NONE).strip().upper()
+        workspace_repo_ref = str(data.get_one_of_inputs(TN_WORKSPACE_REPO_REF, '') or '').strip()
+        workspace_id = data.get_one_of_inputs(TN_WORKSPACE_ID)
+        workspace_name = str(data.get_one_of_inputs(TN_WORKSPACE_NAME, '') or '').strip()
+        agent_name = str(data.get_one_of_inputs(TN_AGENT_NAME, '') or '').strip()
+        webhook_data = parent_data.get_one_of_inputs(TN_WEBHOOK_PAYLOAD, {})
 
         if execution_mode == EXECUTION_MODE_COMMAND and not command:
             data.outputs.ex_data = 'Command is required when execution mode is command'
@@ -302,23 +310,24 @@ class ClientAgentService(Service):
         if execution_mode == EXECUTION_MODE_CODE:
             display_command = f'[inline_code:{code.get("language", "shell")}]'
 
-        data.set_outputs('_execution_mode', execution_mode)
-        data.set_outputs('_command', command)
-        data.set_outputs('_display_command', display_command)
-        data.set_outputs('_code', code)
-        data.set_outputs('_timeout', int(timeout) if timeout else 3600)
-        data.set_outputs('_pipeline_id', pipeline_id)
-        data.set_outputs('_project_id', project_id)
-        data.set_outputs('_client_repo_url', client_repo_url)
-        data.set_outputs('_client_repo_ref', client_repo_ref)
-        data.set_outputs('_project_environment', self._normalize_env_parameters(project_environment))
-        data.set_outputs('_declared_environment', self._normalize_env_parameters(declared_environment))
-        data.set_outputs('_parameters', self._normalize_env_parameters(parameters))
-        data.set_outputs('_plugin_output_bindings', self._normalize_output_bindings(output_bindings))
-        data.set_outputs('_wait_start_time', timezone.now().isoformat())
-        data.set_outputs('_hb_timeout_miss_count', 0)
-        data.set_outputs('_hb_last_seen_heartbeat', '')
-        data.set_outputs('_tn_webhook_data', webhook_data)
+        data.set_outputs('_tn_execution_mode', execution_mode)
+        data.set_outputs('_tn_command', command)
+        data.set_outputs('_tn_display_command', display_command)
+        data.set_outputs('_tn_code', code)
+        data.set_outputs('_tn_timeout', int(timeout) if timeout else 3600)
+        data.set_outputs('_tn_pipeline_id', pipeline_id)
+        data.set_outputs('_tn_project_id', project_id)
+        data.set_outputs('_tn_task_id', task_instance_id)
+        data.set_outputs('_tn_client_repo_url', client_repo_url)
+        data.set_outputs('_tn_client_repo_ref', client_repo_ref)
+        data.set_outputs('_tn_project_environment', self._normalize_env_parameters(project_environment))
+        data.set_outputs('_tn_declared_environment', self._normalize_env_parameters(declared_environment))
+        data.set_outputs('_tn_parameters', self._normalize_env_parameters(parameters))
+        data.set_outputs('_tn_plugin_output_bindings', self._normalize_output_bindings(output_bindings))
+        data.set_outputs('_tn_wait_start_time', timezone.now().isoformat())
+        data.set_outputs('_tn_hb_timeout_miss_count', 0)
+        data.set_outputs('_tn_hb_last_seen_heartbeat', '')
+        data.set_outputs('_tn_webhook_payload', webhook_data)
 
         if workspace_mode == WORKSPACE_MODE_WORKSPACE:
             if not workspace_id:
@@ -353,15 +362,16 @@ class ClientAgentService(Service):
     def _dispatch_task(self, data, *, workspace, workspace_name, agent):
         from client_agents.models import AgentTask
 
-        execution_mode = self._normalize_execution_mode(data.get_one_of_outputs('_execution_mode', EXECUTION_MODE_COMMAND))
-        command = data.get_one_of_outputs('_command')
-        display_command = str(data.get_one_of_outputs('_display_command', command) or '')
-        code = self._normalize_code_input(data.get_one_of_outputs('_code', {}))
-        timeout = data.get_one_of_outputs('_timeout', 3600)
-        pipeline_id = data.get_one_of_outputs('_pipeline_id', '')
-        client_repo_url = data.get_one_of_outputs('_client_repo_url', '')
-        client_repo_ref = data.get_one_of_outputs('_client_repo_ref', 'main')
-        project_id = data.get_one_of_outputs('_project_id')
+        execution_mode = self._normalize_execution_mode(data.get_one_of_outputs('_tn_execution_mode', EXECUTION_MODE_COMMAND))
+        command = data.get_one_of_outputs('_tn_command')
+        display_command = str(data.get_one_of_outputs('_tn_display_command', command) or '')
+        code = self._normalize_code_input(data.get_one_of_outputs('_tn_code', {}))
+        timeout = data.get_one_of_outputs('_tn_timeout', 3600)
+        pipeline_id = data.get_one_of_outputs('_tn_pipeline_id', '')
+        client_repo_url = data.get_one_of_outputs('_tn_client_repo_url', '')
+        client_repo_ref = data.get_one_of_outputs('_tn_client_repo_ref', 'main')
+        project_id = data.get_one_of_outputs('_tn_project_id')
+        task_instance_id = data.get_one_of_outputs('_tn_task_id', '')
         client_repo_token = ''
         if project_id:
             from components.client_repo_plugins import get_project_client_repo_config
@@ -375,10 +385,11 @@ class ClientAgentService(Service):
                 if not client_repo_ref:
                     client_repo_ref = repo_config['repo_ref']
                 client_repo_token = repo_config['repo_token']
-        webhook_data = {"webhook_payload": self._normalize_env_parameters(data.get_one_of_outputs('_tn_webhook_data', {}))}
-        project_environment = self._normalize_env_parameters(data.get_one_of_outputs('_project_environment', {}))
-        declared_environment = self._normalize_env_parameters(data.get_one_of_outputs('_declared_environment', {}))
-        task_parameters = self._normalize_env_parameters(data.get_one_of_outputs('_parameters', {}))
+        raw_webhook_payload = data.get_one_of_outputs('_tn_webhook_payload', {})
+        webhook_data = {AGENT_ENV_WEBHOOK_PAYLOAD: self._normalize_env_parameters(raw_webhook_payload)}
+        project_environment = self._normalize_env_parameters(data.get_one_of_outputs('_tn_project_environment', {}))
+        declared_environment = self._normalize_env_parameters(data.get_one_of_outputs('_tn_declared_environment', {}))
+        task_parameters = self._normalize_env_parameters(data.get_one_of_outputs('_tn_parameters', {}))
         base_environment = self._normalize_env_parameters(agent.environment)
         try:
             auth_environment = self._build_required_auth_environment(pipeline_id)
@@ -387,20 +398,26 @@ class ClientAgentService(Service):
             return False
 
         system_environment = {}
+        if project_id not in (None, ''):
+            system_environment[AGENT_ENV_PROJECT_ID] = str(project_id)
+        agent_name_value = str(getattr(agent, 'name', '') or '').strip()
+        if agent_name_value:
+            system_environment[AGENT_ENV_AGENT_NAME] = agent_name_value
         if pipeline_id:
-            system_environment["TASKNEXUS_PIPELINE_ID"] = str(pipeline_id)
-            try:
-                from tasks.models import TaskInstance
+            system_environment[AGENT_ENV_PIPELINE_ID] = str(pipeline_id)
+            if task_instance_id in (None, ''):
+                try:
+                    from tasks.models import TaskInstance
 
-                task_instance_id = (
-                    TaskInstance.objects.filter(pipeline_id=pipeline_id)
-                    .values_list("id", flat=True)
-                    .first()
-                )
-                if task_instance_id:
-                    system_environment["TASKNEXUS_TASK_ID"] = str(task_instance_id)
-            except Exception:
-                pass
+                    task_instance_id = (
+                        TaskInstance.objects.filter(pipeline_id=pipeline_id)
+                        .values_list('id', flat=True)
+                        .first()
+                    )
+                except Exception:
+                    task_instance_id = None
+        if task_instance_id not in (None, ''):
+            system_environment[AGENT_ENV_TASK_ID] = str(task_instance_id)
 
         merged_environment = self._merge_environments(
             (
@@ -446,7 +463,7 @@ class ClientAgentService(Service):
             AgentTask.objects.filter(id=task_id).update(dispatch_payload=dispatch_payload)
             
             data.set_outputs('task_id', task_id)
-            data.set_outputs('_dispatch_time', timezone.now().isoformat())
+            data.set_outputs('_tn_dispatch_time', timezone.now().isoformat())
         except Exception as e:
             data.outputs.ex_data = str(e)
             return False
@@ -492,8 +509,8 @@ class ClientAgentService(Service):
         
         if status == 'CANCELLED':
             data.outputs.ex_data = task.error_message or '任务已取消'
-            data.set_outputs('_hb_timeout_miss_count', 0)
-            data.set_outputs('_hb_last_seen_heartbeat', '')
+            data.set_outputs('_tn_hb_timeout_miss_count', 0)
+            data.set_outputs('_tn_hb_last_seen_heartbeat', '')
             self._finish_schedule(data)
             return False
         
@@ -505,7 +522,7 @@ class ClientAgentService(Service):
             data.set_outputs('result', normalized_result)
             self._apply_output_bindings(
                 data,
-                data.get_one_of_outputs('_plugin_output_bindings', []),
+                data.get_one_of_outputs('_tn_plugin_output_bindings', []),
                 task_id=task_id,
                 exit_code=task.exit_code if task.exit_code is not None else -1,
                 stdout=task.stdout,
@@ -513,23 +530,21 @@ class ClientAgentService(Service):
                 result=normalized_result,
             )
             data.outputs.ex_data = task.error_message
-            data.set_outputs('_hb_timeout_miss_count', 0)
-            data.set_outputs('_hb_last_seen_heartbeat', '')
+            data.set_outputs('_tn_hb_timeout_miss_count', 0)
+            data.set_outputs('_tn_hb_last_seen_heartbeat', '')
             self._finish_schedule(data)
             return status == 'COMPLETED'
         
         if status in ['PENDING', 'DISPATCHED', 'RUNNING']:
-            # Check heartbeat timeout for running tasks
             if status == 'RUNNING':
-                miss_count = int(data.get_one_of_outputs('_hb_timeout_miss_count', 0) or 0)
-                last_seen_heartbeat = data.get_one_of_outputs('_hb_last_seen_heartbeat', '') or ''
+                miss_count = int(data.get_one_of_outputs('_tn_hb_timeout_miss_count', 0) or 0)
+                last_seen_heartbeat = data.get_one_of_outputs('_tn_hb_last_seen_heartbeat', '') or ''
                 current_heartbeat = task.last_heartbeat
                 current_heartbeat_iso = current_heartbeat.isoformat() if current_heartbeat else ''
 
-                # 心跳前进说明 agent 仍存活，先清零计数
                 if current_heartbeat_iso and current_heartbeat_iso != last_seen_heartbeat:
                     miss_count = 0
-                    data.set_outputs('_hb_last_seen_heartbeat', current_heartbeat_iso)
+                    data.set_outputs('_tn_hb_last_seen_heartbeat', current_heartbeat_iso)
 
                 activity_reference = current_heartbeat or getattr(task, 'started_at', None)
 
@@ -537,7 +552,7 @@ class ClientAgentService(Service):
                     activity_elapsed = (timezone.now() - activity_reference).total_seconds()
                     if activity_elapsed > HEARTBEAT_TIMEOUT_SECONDS:
                         miss_count += 1
-                        data.set_outputs('_hb_timeout_miss_count', miss_count)
+                        data.set_outputs('_tn_hb_timeout_miss_count', miss_count)
                         if miss_count >= HEARTBEAT_TIMEOUT_RETRY:
                             AgentTask.objects.filter(id=task_id).update(
                                 status='FAILED',
@@ -545,23 +560,21 @@ class ClientAgentService(Service):
                                 finished_at=timezone.now()
                             )
                             data.outputs.ex_data = 'Task heartbeat timeout'
-                            data.set_outputs('_hb_timeout_miss_count', 0)
-                            data.set_outputs('_hb_last_seen_heartbeat', '')
+                            data.set_outputs('_tn_hb_timeout_miss_count', 0)
+                            data.set_outputs('_tn_hb_last_seen_heartbeat', '')
                             self._finish_schedule(data)
                             return False
                     else:
-                        # 未超时则立即恢复
                         if miss_count != 0:
                             miss_count = 0
-                        data.set_outputs('_hb_timeout_miss_count', miss_count)
+                        data.set_outputs('_tn_hb_timeout_miss_count', miss_count)
                 else:
-                    # started_at 也不存在时，回退到原来的等待逻辑
                     if miss_count != 0:
                         miss_count = 0
-                    data.set_outputs('_hb_timeout_miss_count', miss_count)
+                    data.set_outputs('_tn_hb_timeout_miss_count', miss_count)
             
-            dispatch_time_str = data.get_one_of_outputs('_dispatch_time')
-            timeout = data.get_one_of_outputs('_timeout', 3600)
+            dispatch_time_str = data.get_one_of_outputs('_tn_dispatch_time')
+            timeout = data.get_one_of_outputs('_tn_timeout', 3600)
             
             if dispatch_time_str:
                 try:
@@ -576,8 +589,8 @@ class ClientAgentService(Service):
                         )
                         
                         data.outputs.ex_data = f'Task timed out after {timeout} seconds'
-                        data.set_outputs('_hb_timeout_miss_count', 0)
-                        data.set_outputs('_hb_last_seen_heartbeat', '')
+                        data.set_outputs('_tn_hb_timeout_miss_count', 0)
+                        data.set_outputs('_tn_hb_last_seen_heartbeat', '')
                         self._finish_schedule(data)
                         return False
                 except (ValueError, TypeError):

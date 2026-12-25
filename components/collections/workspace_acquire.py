@@ -8,6 +8,18 @@ from pipeline.component_framework.component import Component
 from pipeline.core.flow.activity import Service, StaticIntervalGenerator
 
 from client_agents.dispatch_stream import publish_dispatch_event
+from params.naming import (
+    TN_AGENT_NAME,
+    TN_PIPELINE_ID,
+    TN_PROJECT_ID,
+    TN_WORKSPACE_AGENT_NAME,
+    TN_WORKSPACE_ID,
+    TN_WORKSPACE_LABEL,
+    TN_WORKSPACE_MODE,
+    TN_WORKSPACE_NAME,
+    TN_WORKSPACE_REPO_REF,
+    TN_WORKSPACE_STRATEGY,
+)
 from tasks.workspace_runtime import upsert_workspace_scope
 from workflows.workspace import (
     WORKSPACE_MODE_NONE,
@@ -71,13 +83,13 @@ class WorkspaceAcquireService(Service):
         workspace_agent_name="",
         workspace_repo_ref="",
     ):
-        data.set_outputs("__workspace_id", workspace_id)
-        data.set_outputs("__workspace_name", workspace_name)
-        data.set_outputs("__agent_name", agent_name)
-        data.set_outputs("workspace_mode", workspace_mode)
-        data.set_outputs("workspace_label", workspace_label)
-        data.set_outputs("workspace_agent_name", workspace_agent_name)
-        data.set_outputs("workspace_repo_ref", workspace_repo_ref)
+        data.set_outputs(TN_WORKSPACE_ID, workspace_id)
+        data.set_outputs(TN_WORKSPACE_NAME, workspace_name)
+        data.set_outputs(TN_AGENT_NAME, agent_name)
+        data.set_outputs(TN_WORKSPACE_MODE, workspace_mode)
+        data.set_outputs(TN_WORKSPACE_LABEL, workspace_label)
+        data.set_outputs(TN_WORKSPACE_AGENT_NAME, workspace_agent_name)
+        data.set_outputs(TN_WORKSPACE_REPO_REF, workspace_repo_ref)
 
     def _try_acquire_workspace(self, workspace_label, pipeline_id="", workspace_agent_name=""):
         from client_agents.models import AgentWorkspace
@@ -117,11 +129,11 @@ class WorkspaceAcquireService(Service):
         from client_agents.models import AgentTask
 
         agent = workspace.agent
-        project_id = data.get_one_of_outputs("_project_id", "")
-        client_repo_url = data.get_one_of_outputs("_client_repo_url", "")
-        client_repo_ref = data.get_one_of_outputs("_client_repo_ref", "main")
+        project_id = data.get_one_of_outputs("_tn_project_id", "")
+        client_repo_url = data.get_one_of_outputs("_tn_client_repo_url", "")
+        client_repo_ref = data.get_one_of_outputs("_tn_client_repo_ref", "main")
         _, _, client_repo_token = self._get_project_repo_config(project_id)
-        pipeline_id = data.get_one_of_outputs("_pipeline_id", "")
+        pipeline_id = data.get_one_of_outputs("_tn_pipeline_id", "")
         try:
             environment = self._build_prepare_environment(agent.environment, pipeline_id)
         except Exception as exc:
@@ -159,7 +171,7 @@ class WorkspaceAcquireService(Service):
             data.outputs.ex_data = f"Failed to create workspace prepare task: {exc}"
             return False
 
-        data.set_outputs("_prepare_task_id", task.id)
+        data.set_outputs("_tn_prepare_task_id", task.id)
         dispatch_payload["task_id"] = task.id
         sealed_payload = seal_dispatch_payload(dispatch_payload)
         AgentTask.objects.filter(id=task.id).update(dispatch_payload=sealed_payload)
@@ -199,10 +211,10 @@ class WorkspaceAcquireService(Service):
         from client_agents.dispatch_security import seal_dispatch_payload
         from client_agents.models import AgentTask
 
-        pipeline_id = data.get_one_of_outputs("_pipeline_id", "")
-        project_id = data.get_one_of_outputs("_project_id", "")
-        client_repo_url = data.get_one_of_outputs("_client_repo_url", "")
-        client_repo_ref = data.get_one_of_outputs("_client_repo_ref", "main")
+        pipeline_id = data.get_one_of_outputs("_tn_pipeline_id", "")
+        project_id = data.get_one_of_outputs("_tn_project_id", "")
+        client_repo_url = data.get_one_of_outputs("_tn_client_repo_url", "")
+        client_repo_ref = data.get_one_of_outputs("_tn_client_repo_ref", "main")
         _, _, client_repo_token = self._get_project_repo_config(project_id)
         try:
             environment = self._build_prepare_environment(agent.environment, pipeline_id)
@@ -241,7 +253,7 @@ class WorkspaceAcquireService(Service):
             data.outputs.ex_data = f"Failed to create sandbox prepare task: {exc}"
             return False
 
-        data.set_outputs("_prepare_task_id", task.id)
+        data.set_outputs("_tn_prepare_task_id", task.id)
         dispatch_payload["task_id"] = task.id
         sealed_payload = seal_dispatch_payload(dispatch_payload)
         AgentTask.objects.filter(id=task.id).update(dispatch_payload=sealed_payload)
@@ -295,35 +307,35 @@ class WorkspaceAcquireService(Service):
             workspace_id=workspace_id or None,
             workspace_name=workspace_name,
             agent_name=agent_name,
-            client_repo_ref=data.get_one_of_outputs("_client_repo_ref", ""),
+            client_repo_ref=data.get_one_of_outputs("_tn_client_repo_ref", ""),
             borrowed_from=borrowed_from,
         )
-        data.set_outputs("_phase", "ready")
+        data.set_outputs("_tn_phase", "ready")
         self.finish_schedule()
         return True
 
     def execute(self, data, parent_data):
-        workspace_strategy = str(data.get_one_of_inputs("workspace_strategy", "") or "").strip().upper()
-        workspace_mode = str(data.get_one_of_inputs("workspace_mode", WORKSPACE_MODE_NONE) or WORKSPACE_MODE_NONE).strip().upper()
-        workspace_label = str(data.get_one_of_inputs("workspace_label", "") or "").strip()
-        workspace_agent_name = str(data.get_one_of_inputs("workspace_agent_name", "") or "").strip()
-        workspace_repo_ref = str(data.get_one_of_inputs("workspace_repo_ref", "") or "").strip()
-        inherited_workspace_id = data.get_one_of_inputs("__workspace_id", "")
-        inherited_workspace_name = str(data.get_one_of_inputs("__workspace_name", "") or "").strip()
-        inherited_agent_name = str(data.get_one_of_inputs("__agent_name", "") or "").strip()
+        workspace_strategy = str(data.get_one_of_inputs(TN_WORKSPACE_STRATEGY, "") or "").strip().upper()
+        workspace_mode = str(data.get_one_of_inputs(TN_WORKSPACE_MODE, WORKSPACE_MODE_NONE) or WORKSPACE_MODE_NONE).strip().upper()
+        workspace_label = str(data.get_one_of_inputs(TN_WORKSPACE_LABEL, "") or "").strip()
+        workspace_agent_name = str(data.get_one_of_inputs(TN_WORKSPACE_AGENT_NAME, "") or "").strip()
+        workspace_repo_ref = str(data.get_one_of_inputs(TN_WORKSPACE_REPO_REF, "") or "").strip()
+        inherited_workspace_id = data.get_one_of_inputs(TN_WORKSPACE_ID, "")
+        inherited_workspace_name = str(data.get_one_of_inputs(TN_WORKSPACE_NAME, "") or "").strip()
+        inherited_agent_name = str(data.get_one_of_inputs(TN_AGENT_NAME, "") or "").strip()
         timeout = int(data.get_one_of_inputs("timeout", MAX_WAIT_FOR_WORKSPACE) or MAX_WAIT_FOR_WORKSPACE)
-        pipeline_id = parent_data.get_one_of_inputs("pipeline_id", "")
-        project_id = parent_data.get_one_of_inputs("project_id", "")
+        pipeline_id = parent_data.get_one_of_inputs(TN_PIPELINE_ID, "")
+        project_id = parent_data.get_one_of_inputs(TN_PROJECT_ID, "")
 
         client_repo_url, project_repo_ref, _ = self._get_project_repo_config(project_id)
         client_repo_ref = workspace_repo_ref or project_repo_ref
-        data.set_outputs("_pipeline_id", pipeline_id)
-        data.set_outputs("_project_id", project_id)
-        data.set_outputs("_timeout", timeout)
-        data.set_outputs("_wait_start_time", timezone.now())
-        data.set_outputs("_client_repo_url", client_repo_url)
-        data.set_outputs("_client_repo_ref", client_repo_ref)
-        data.set_outputs("_resource_type", "none")
+        data.set_outputs("_tn_pipeline_id", pipeline_id)
+        data.set_outputs("_tn_project_id", project_id)
+        data.set_outputs("_tn_timeout", timeout)
+        data.set_outputs("_tn_wait_start_time", timezone.now())
+        data.set_outputs("_tn_client_repo_url", client_repo_url)
+        data.set_outputs("_tn_client_repo_ref", client_repo_ref)
+        data.set_outputs("_tn_resource_type", "none")
         self._set_system_outputs(
             data,
             workspace_id=inherited_workspace_id,
@@ -363,7 +375,7 @@ class WorkspaceAcquireService(Service):
                 client_repo_ref=client_repo_ref,
                 borrowed_from=pipeline_id,
             )
-            data.set_outputs("_phase", "reused_parent")
+            data.set_outputs("_tn_phase", "reused_parent")
             self.finish_schedule()
             return True
 
@@ -390,7 +402,7 @@ class WorkspaceAcquireService(Service):
                 client_repo_ref="",
                 borrowed_from="",
             )
-            data.set_outputs("_phase", "ready")
+            data.set_outputs("_tn_phase", "ready")
             self.finish_schedule()
             return True
 
@@ -407,8 +419,8 @@ class WorkspaceAcquireService(Service):
                 client_repo_ref=client_repo_ref,
                 borrowed_from="",
             )
-            data.set_outputs("_phase", "acquiring_workspace")
-            data.set_outputs("_resource_type", "workspace")
+            data.set_outputs("_tn_phase", "acquiring_workspace")
+            data.set_outputs("_tn_resource_type", "workspace")
             workspace = self._try_acquire_workspace(
                 workspace_label,
                 pipeline_id,
@@ -416,12 +428,12 @@ class WorkspaceAcquireService(Service):
             )
             if not workspace:
                 self._record_scope(phase="waiting")
-                data.set_outputs("_phase", "waiting")
+                data.set_outputs("_tn_phase", "waiting")
                 return True
 
-            data.set_outputs("_workspace_id_cached", workspace.id)
-            data.set_outputs("_workspace_name_cached", workspace.name)
-            data.set_outputs("_agent_name_cached", workspace.agent.name)
+            data.set_outputs("_tn_workspace_id", workspace.id)
+            data.set_outputs("_tn_workspace_name", workspace.name)
+            data.set_outputs("_tn_agent_name", workspace.agent.name)
             if client_repo_url:
                 self._set_system_outputs(
                     data,
@@ -445,7 +457,7 @@ class WorkspaceAcquireService(Service):
                     client_repo_ref=client_repo_ref,
                     borrowed_from="",
                 )
-                data.set_outputs("_phase", "preparing_repo")
+                data.set_outputs("_tn_phase", "preparing_repo")
                 return self._dispatch_workspace_prepare_task(data, workspace)
 
             return self._mark_ready(
@@ -474,8 +486,8 @@ class WorkspaceAcquireService(Service):
                 client_repo_ref=client_repo_ref,
                 borrowed_from="",
             )
-            data.set_outputs("_phase", "selecting_agent")
-            data.set_outputs("_resource_type", "sandbox")
+            data.set_outputs("_tn_phase", "selecting_agent")
+            data.set_outputs("_tn_resource_type", "sandbox")
             agent = self._select_online_agent(workspace_agent_name, workspace_label)
             if not agent:
                 if workspace_agent_name:
@@ -502,8 +514,8 @@ class WorkspaceAcquireService(Service):
                 return False
 
             workspace_name = self._build_sandbox_workspace_name(workspace_label)
-            data.set_outputs("_workspace_name_cached", workspace_name)
-            data.set_outputs("_agent_name_cached", agent.name)
+            data.set_outputs("_tn_workspace_name", workspace_name)
+            data.set_outputs("_tn_agent_name", agent.name)
             self._set_system_outputs(
                 data,
                 workspace_id="",
@@ -526,7 +538,7 @@ class WorkspaceAcquireService(Service):
                 client_repo_ref=client_repo_ref,
                 borrowed_from="",
             )
-            data.set_outputs("_phase", "preparing_repo")
+            data.set_outputs("_tn_phase", "preparing_repo")
             return self._dispatch_sandbox_prepare_task(data, agent, workspace_name)
 
         data.outputs.ex_data = f"Unsupported workspace_mode: {workspace_mode}"
@@ -535,19 +547,19 @@ class WorkspaceAcquireService(Service):
     def schedule(self, data, parent_data, callback_data=None):
         from client_agents.models import AgentTask
 
-        phase = data.get_one_of_outputs("_phase", "waiting")
-        workspace_mode = str(data.get_one_of_outputs("workspace_mode", "") or "").strip().upper()
-        workspace_label = str(data.get_one_of_outputs("workspace_label", "") or "").strip()
-        workspace_agent_name = str(data.get_one_of_outputs("workspace_agent_name", "") or "").strip()
-        workspace_repo_ref = str(data.get_one_of_outputs("workspace_repo_ref", "") or "").strip()
+        phase = data.get_one_of_outputs("_tn_phase", "waiting")
+        workspace_mode = str(data.get_one_of_outputs(TN_WORKSPACE_MODE, "") or "").strip().upper()
+        workspace_label = str(data.get_one_of_outputs(TN_WORKSPACE_LABEL, "") or "").strip()
+        workspace_agent_name = str(data.get_one_of_outputs(TN_WORKSPACE_AGENT_NAME, "") or "").strip()
+        workspace_repo_ref = str(data.get_one_of_outputs(TN_WORKSPACE_REPO_REF, "") or "").strip()
 
         if phase in {"ready", "reused_parent"}:
             self.finish_schedule()
             return True
 
         if phase in {"waiting", "acquiring_workspace"}:
-            wait_start = data.get_one_of_outputs("_wait_start_time")
-            timeout = int(data.get_one_of_outputs("_timeout", MAX_WAIT_FOR_WORKSPACE) or MAX_WAIT_FOR_WORKSPACE)
+            wait_start = data.get_one_of_outputs("_tn_wait_start_time")
+            timeout = int(data.get_one_of_outputs("_tn_timeout", MAX_WAIT_FOR_WORKSPACE) or MAX_WAIT_FOR_WORKSPACE)
             if wait_start:
                 elapsed = (timezone.now() - wait_start).total_seconds()
                 if elapsed > timeout:
@@ -555,7 +567,7 @@ class WorkspaceAcquireService(Service):
                     self.finish_schedule()
                     return False
 
-            pipeline_id = data.get_one_of_outputs("_pipeline_id", "")
+            pipeline_id = data.get_one_of_outputs("_tn_pipeline_id", "")
             workspace = self._try_acquire_workspace(
                 workspace_label,
                 pipeline_id,
@@ -563,11 +575,11 @@ class WorkspaceAcquireService(Service):
             )
             if not workspace:
                 self._record_scope(phase="waiting")
-                data.set_outputs("_phase", "waiting")
+                data.set_outputs("_tn_phase", "waiting")
                 return True
 
-            client_repo_url = data.get_one_of_outputs("_client_repo_url", "")
-            client_repo_ref = data.get_one_of_outputs("_client_repo_ref", "")
+            client_repo_url = data.get_one_of_outputs("_tn_client_repo_url", "")
+            client_repo_ref = data.get_one_of_outputs("_tn_client_repo_ref", "")
             if client_repo_url:
                 self._set_system_outputs(
                     data,
@@ -591,7 +603,7 @@ class WorkspaceAcquireService(Service):
                     client_repo_ref=client_repo_ref,
                     borrowed_from="",
                 )
-                data.set_outputs("_phase", "preparing_repo")
+                data.set_outputs("_tn_phase", "preparing_repo")
                 return self._dispatch_workspace_prepare_task(data, workspace)
 
             return self._mark_ready(
@@ -608,7 +620,7 @@ class WorkspaceAcquireService(Service):
             )
 
         if phase == "preparing_repo":
-            prepare_task_id = data.get_one_of_outputs("_prepare_task_id")
+            prepare_task_id = data.get_one_of_outputs("_tn_prepare_task_id")
             if not prepare_task_id:
                 data.outputs.ex_data = "Prepare task ID not found"
                 self.finish_schedule()
@@ -625,10 +637,10 @@ class WorkspaceAcquireService(Service):
                 return self._mark_ready(
                     data,
                     owner=True,
-                    resource_type=str(data.get_one_of_outputs("_resource_type", "none") or "none"),
-                    workspace_id=data.get_one_of_outputs("__workspace_id", ""),
-                    workspace_name=str(data.get_one_of_outputs("__workspace_name", "") or ""),
-                    agent_name=str(data.get_one_of_outputs("__agent_name", "") or ""),
+                    resource_type=str(data.get_one_of_outputs("_tn_resource_type", "none") or "none"),
+                    workspace_id=data.get_one_of_outputs(TN_WORKSPACE_ID, ""),
+                    workspace_name=str(data.get_one_of_outputs(TN_WORKSPACE_NAME, "") or ""),
+                    agent_name=str(data.get_one_of_outputs(TN_AGENT_NAME, "") or ""),
                     workspace_mode=workspace_mode,
                     workspace_label=workspace_label,
                     workspace_agent_name=workspace_agent_name,
@@ -647,26 +659,26 @@ class WorkspaceAcquireService(Service):
 
     def inputs_format(self):
         return [
-            self.InputItem(name="Workspace Strategy", key="workspace_strategy", type="string", required=False),
-            self.InputItem(name="Workspace Mode", key="workspace_mode", type="string", required=False),
-            self.InputItem(name="Workspace Label", key="workspace_label", type="string", required=False),
-            self.InputItem(name="Workspace Agent Name", key="workspace_agent_name", type="string", required=False),
-            self.InputItem(name="Workspace Repo Ref", key="workspace_repo_ref", type="string", required=False),
-            self.InputItem(name="Inherited Workspace ID", key="__workspace_id", type="string", required=False),
-            self.InputItem(name="Inherited Workspace Name", key="__workspace_name", type="string", required=False),
-            self.InputItem(name="Inherited Agent Name", key="__agent_name", type="string", required=False),
-            self.InputItem(name="Timeout (s)", key="timeout", type="int", required=False),
+            self.InputItem(name="工作空间策略", key=TN_WORKSPACE_STRATEGY, type="string", required=False),
+            self.InputItem(name="工作空间模式", key=TN_WORKSPACE_MODE, type="string", required=False),
+            self.InputItem(name="工作空间标签", key=TN_WORKSPACE_LABEL, type="string", required=False),
+            self.InputItem(name="指定目标代理", key=TN_WORKSPACE_AGENT_NAME, type="string", required=False),
+            self.InputItem(name="代码分支 Ref", key=TN_WORKSPACE_REPO_REF, type="string", required=False),
+            self.InputItem(name="继承工作空间 ID", key=TN_WORKSPACE_ID, type="string", required=False),
+            self.InputItem(name="继承工作空间名称", key=TN_WORKSPACE_NAME, type="string", required=False),
+            self.InputItem(name="继承执行代理", key=TN_AGENT_NAME, type="string", required=False),
+            self.InputItem(name="超时时间（秒）", key="timeout", type="int", required=False),
         ]
 
     def outputs_format(self):
         return [
-            self.OutputItem(name="Workspace ID", key="__workspace_id", type="string"),
-            self.OutputItem(name="Workspace Name", key="__workspace_name", type="string"),
-            self.OutputItem(name="Agent Name", key="__agent_name", type="string"),
-            self.OutputItem(name="Workspace Mode", key="workspace_mode", type="string"),
-            self.OutputItem(name="Workspace Label", key="workspace_label", type="string"),
-            self.OutputItem(name="Workspace Agent Name", key="workspace_agent_name", type="string"),
-            self.OutputItem(name="Workspace Repo Ref", key="workspace_repo_ref", type="string"),
+            self.OutputItem(name="工作空间 ID", key=TN_WORKSPACE_ID, type="string"),
+            self.OutputItem(name="工作空间名称", key=TN_WORKSPACE_NAME, type="string"),
+            self.OutputItem(name="执行代理", key=TN_AGENT_NAME, type="string"),
+            self.OutputItem(name="工作空间模式", key=TN_WORKSPACE_MODE, type="string"),
+            self.OutputItem(name="工作空间标签", key=TN_WORKSPACE_LABEL, type="string"),
+            self.OutputItem(name="指定目标代理", key=TN_WORKSPACE_AGENT_NAME, type="string"),
+            self.OutputItem(name="代码分支 Ref", key=TN_WORKSPACE_REPO_REF, type="string"),
         ]
 
 
