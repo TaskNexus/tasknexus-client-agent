@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Notify, RwLock};
 use tokio::time::{interval, Duration};
 use tokio_tungstenite::{
     connect_async,
@@ -438,6 +438,7 @@ pub struct AgentClient {
     control_sender: Arc<RwLock<Option<mpsc::Sender<ClientMessage>>>>,
     log_sender: Arc<RwLock<Option<mpsc::Sender<QueuedLogMessage>>>>,
     log_ack_offsets: Arc<RwLock<HashMap<i64, u64>>>,
+    log_ack_notify: Arc<Notify>,
     connection_generation: Arc<AtomicU64>,
     modules_snapshot: Arc<RwLock<(String, Vec<serde_json::Value>)>>,
     event_sender: Arc<RwLock<Option<mpsc::UnboundedSender<ControlEvent>>>>,
@@ -454,6 +455,7 @@ impl AgentClient {
             control_sender: Arc::new(RwLock::new(None)),
             log_sender: Arc::new(RwLock::new(None)),
             log_ack_offsets: Arc::new(RwLock::new(HashMap::new())),
+            log_ack_notify: Arc::new(Notify::new()),
             connection_generation: Arc::new(AtomicU64::new(0)),
             modules_snapshot: Arc::new(RwLock::new((String::new(), Vec::new()))),
             event_sender: Arc::new(RwLock::new(None)),
@@ -520,12 +522,15 @@ impl AgentClient {
         self.connection_generation.load(Ordering::SeqCst)
     }
 
+    pub fn log_ack_notify(&self) -> Arc<Notify> {
+        self.log_ack_notify.clone()
+    }
+
     pub async fn record_task_log_ack(&self, task_id: i64, next_offset: u64) {
         let mut ack_offsets = self.log_ack_offsets.write().await;
-        ack_offsets
-            .entry(task_id)
-            .and_modify(|current| *current = (*current).max(next_offset))
-            .or_insert(next_offset);
+        ack_offsets.insert(task_id, next_offset);
+        drop(ack_offsets);
+        self.log_ack_notify.notify_waiters();
     }
 
     pub async fn get_task_log_ack(&self, task_id: i64) -> u64 {
@@ -535,6 +540,10 @@ impl AgentClient {
             .get(&task_id)
             .copied()
             .unwrap_or(0)
+    }
+
+    pub async fn get_task_log_ack_opt(&self, task_id: i64) -> Option<u64> {
+        self.log_ack_offsets.read().await.get(&task_id).copied()
     }
 
     pub async fn clear_task_log_ack(&self, task_id: i64) {
