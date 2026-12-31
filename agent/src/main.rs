@@ -2,6 +2,7 @@
 //!
 //! 提供命令行接口和 Agent 运行逻辑。
 
+mod log_ansi;
 mod task_log_sync;
 
 use chrono::Local;

@@ -4,12 +4,13 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use tokio::time::{Duration, Instant};
 
+use crate::log_ansi::LogAnsiSanitizer;
 use tasknexus_agent::client::AgentClient;
 
 pub(crate) const MAX_LOG_CHUNK_BYTES: usize = 256 * 1024;
 pub(crate) const LOG_APPEND_INTERVAL_MS: u64 = 200;
 pub(crate) const LOG_SYNC_INTERVAL_MS: u64 = 25;
-pub(crate) const LOG_ACTIVE_DEBOUNCE_MS: u64 = 125;
+pub(crate) const LOG_ACTIVE_DEBOUNCE_MS: u64 = 80;
 pub(crate) const LOG_APPEND_ACK_TIMEOUT_MS: u64 = 1000;
 pub(crate) const LOG_FINAL_SYNC_TIMEOUT_MS: u64 = 5000;
 pub(crate) const MAX_STORED_OUTPUT_CHARS: usize = 16 * 1024;
@@ -49,6 +50,7 @@ pub(crate) struct TaskLogSyncState {
     line_timestamp: Option<String>,
     line_buffer: String,
     line_is_stderr: bool,
+    ansi_sanitizer: LogAnsiSanitizer,
     active_display: Option<VisibleLine>,
     pending_active_event: Option<PendingActiveEvent>,
     inflight_append: Option<InflightAppend>,
@@ -73,6 +75,7 @@ impl TaskLogSyncState {
             line_timestamp: None,
             line_buffer: String::new(),
             line_is_stderr: false,
+            ansi_sanitizer: LogAnsiSanitizer::new(),
             active_display: None,
             pending_active_event: None,
             inflight_append: None,
@@ -83,7 +86,8 @@ impl TaskLogSyncState {
     }
 
     pub(crate) fn ingest_chunk(&mut self, chunk: &str, is_stderr: bool) -> std::io::Result<()> {
-        let mut rest = chunk;
+        let sanitized = self.ansi_sanitizer.push(chunk);
+        let mut rest = sanitized.as_str();
         let mut dirty_active = false;
         while !rest.is_empty() {
             match rest.find(['\r', '\n']) {
@@ -258,6 +262,7 @@ impl TaskLogSyncState {
     }
 
     fn refresh_active_from_buffer(&mut self) {
+        self.line_timestamp = Some(Local::now().format("%Y-%m-%dT%H:%M:%S%.3f").to_string());
         let visible = self.build_visible_from_buffer();
         self.update_active_display(visible);
     }
@@ -464,6 +469,22 @@ mod tests {
         let lines: Vec<&str> = written.lines().collect();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].ends_with("progress 100%"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handles_ansi_same_line_progress_overwrites() {
+        let dir = unique_temp_dir("tn_agent_ansi");
+        let mut state = TaskLogSyncState::new(&dir, 45).unwrap();
+        state
+            .ingest_chunk("\x1b[36mDownloading 25%\x1b[0m\x1b[2K\x1b[1GDownloading 100%\n", false)
+            .unwrap();
+        state.flush_local_log_writer().unwrap();
+        let written = fs::read_to_string(&state.local_log_path).unwrap();
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with("Downloading 100%"));
+        assert!(!lines[0].contains('\x1b'));
         let _ = fs::remove_dir_all(&dir);
     }
 
